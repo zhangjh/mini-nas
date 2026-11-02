@@ -2,7 +2,7 @@
   import { onMount, onDestroy, createEventDispatcher } from 'svelte'
   import {
     listMounts, startDedupScan, dedupStatus, cancelDedupScan,
-    dedupGroups, dedupStats, resolveDedup, thumbUrl, indexStatus
+    dedupGroups, dedupStats, resolveDedup, thumbUrl, previewUrl, indexStatus
   } from '../lib/api.js'
 
   const dispatch = createEventDispatcher()
@@ -89,18 +89,50 @@
       groups = r.items || []
       total = r.total || 0
       keepOf = {}
-      for (const g of groups) keepOf[g.id] = defaultKeep(g.members || [])
+      for (const g of groups) keepOf[g.id] = defaultKeep(g)
     } catch (e) {
       error = e.message
     }
     loading = false
   }
 
-  // 默认保留路径最短的一份：重复副本通常是同步工具/多次导入产生的深层拷贝，
-  // 浅路径更可能是原始位置。同长度时按字典序，保证结果稳定可预期。
-  function defaultKeep(members) {
-    if (!members.length) return ''
-    return [...members].sort((a, b) => a.length - b.length || a.localeCompare(b))[0]
+  // 统一成员结构：新接口给 member_infos（带 mtime），老数据只有 members。
+  // 渲染和默认保留都走这里，避免两处各自判空。
+  function memberList(g) {
+    if (g.member_infos?.length) return g.member_infos
+    return (g.members || []).map(p => ({ path: p, mtime: 0 }))
+  }
+
+  // 默认保留修改时间最早的一份：同步工具、多次导入产生的副本时间戳更晚，
+  // 最早的那份通常就是原始文件。mtime 缺失（0）时排在最后而不是当成最早，
+  // 否则一堆 0 会顶掉真正最早的原始文件。
+  function defaultKeep(g) {
+    const list = memberList(g)
+    if (!list.length) return ''
+    return [...list].sort((a, b) => {
+      const ta = a.mtime || 0
+      const tb = b.mtime || 0
+      if (ta !== tb) {
+        if (!ta) return 1
+        if (!tb) return -1
+        return ta - tb
+      }
+      // 时间相同时退回路径最短，再退回字典序，保证结果稳定可预期。
+      return a.path.length - b.path.length || a.path.localeCompare(b.path)
+    })[0].path
+  }
+
+  function fmtTime(ms) {
+    if (!ms) return '时间未知'
+    const d = new Date(ms)
+    const pad = n => String(n).padStart(2, '0')
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  }
+
+  // 非图片文件没有缩略图，用扩展名占位，避免整行左边缘参差不齐。
+  function fileExt(p) {
+    const i = p.lastIndexOf('.')
+    return i > 0 ? p.slice(i + 1).toUpperCase().slice(0, 4) : 'FILE'
   }
 
   async function startScan() {
@@ -208,7 +240,7 @@
     const label = mode === 'delete' ? '移入回收站' : '合并为硬链接'
     if (!confirm(
       `当前页 ${groups.length} 组重复，共 ${files} 个副本将被${label}，可释放 ${fmtSize(bytes)}。\n\n` +
-      `每组保留路径最短的一份。\n${modeTip(mode)}\n\n确认执行？`
+      `每组保留修改时间最早的一份。\n${modeTip(mode)}\n\n确认执行？`
     )) return
 
     busy = 'all'
@@ -354,14 +386,24 @@
               </button>
             </div>
             <div class="members">
-              {#each g.members || [] as p}
-                <label class="member" class:keep={keepOf[g.id] === p}>
-                  <input type="radio" bind:group={keepOf[g.id]} value={p} />
-                  {#if IMAGE_EXT.test(p)}
-                    <img class="thumb" src={thumbUrl(p)} alt="" loading="lazy" />
+              {#each memberList(g) as m (m.path)}
+                <label class="member" class:keep={keepOf[g.id] === m.path}>
+                  <input type="radio" bind:group={keepOf[g.id]} value={m.path} />
+                  {#if IMAGE_EXT.test(m.path)}
+                    <a class="thumb-link" href={previewUrl(m.path)} target="_blank" rel="noopener"
+                       on:click|stopPropagation title="点击查看大图">
+                      <img class="thumb" src={thumbUrl(m.path)} alt="" loading="lazy" />
+                    </a>
+                  {:else}
+                    <span class="thumb thumb-file">{fileExt(m.path)}</span>
                   {/if}
-                  <span class="member-path" title={p}>{p}</span>
-                  <span class="member-tag">{keepOf[g.id] === p ? '保留' : '清理'}</span>
+                  <span class="member-main">
+                    <span class="member-path" title={m.path}>{m.path}</span>
+                    <span class="member-time">{fmtTime(m.mtime)}</span>
+                  </span>
+                  <span class="member-tag" class:tag-keep={keepOf[g.id] === m.path}>
+                    {keepOf[g.id] === m.path ? '保留' : '清理'}
+                  </span>
                 </label>
               {/each}
             </div>
@@ -547,28 +589,47 @@
   .member {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 4px 6px;
+    gap: 10px;
+    padding: 6px 8px;
     border-radius: 6px;
     font-size: 0.8rem;
     cursor: pointer;
   }
   .member:hover { background: var(--surface2); }
   .member.keep { background: rgba(34, 197, 94, 0.08); }
+  .thumb-link { display: flex; flex: 0 0 auto; }
   .thumb {
-    width: 34px;
-    height: 34px;
+    width: 56px;
+    height: 56px;
     object-fit: cover;
     border-radius: 4px;
     flex: 0 0 auto;
+    background: var(--surface2);
+  }
+  .thumb-file {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.62rem;
+    font-weight: 600;
+    color: var(--text2);
+    letter-spacing: 0.02em;
+  }
+  .member-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
   }
   .member-path {
-    flex: 1;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .member-tag { font-size: 0.72rem; color: var(--text2); }
+  .member-time { font-size: 0.72rem; color: var(--text2); }
+  .member-tag { font-size: 0.72rem; color: var(--text2); flex: 0 0 auto; }
+  .member-tag.tag-keep { color: #16a34a; font-weight: 600; }
 
   .pager {
     display: flex;

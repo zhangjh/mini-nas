@@ -98,17 +98,29 @@ type DedupSkip struct {
 }
 
 // DupGroup 是一组内容完全相同（md5 与 size 均一致）的文件。
+// DupMember 是重复组里的一个成员。
+//
+// 带上 mtime 是为了让界面能按「保留时间最早的一份」给出默认值——同步工具
+// 产生的副本通常时间戳更晚，最早的那份一般就是原始文件。
+type DupMember struct {
+	Path  string `json:"path"`
+	MTime int64  `json:"mtime"`
+}
+
 type DupGroup struct {
 	ID string `json:"id"`
-	// MD5 存的是扫描时算出的**抽样**指纹，只用于把文件归到同一组。
-	// 字段名沿用历史命名，不代表内容已做全量校验——真正的全量比对发生在
-	// 清理执行前（DedupService.Resolve），不要拿这个值当内容一致的证据。
+	// MD5 存的是扫描时算出的**预筛**指纹，只用于把文件归到同一组。
+	// 字段名沿用历史命名，不代表内容已做全量校验。同名直判的组里存的是
+	// "name:<文件名>"，同样只是分组依据，不是内容哈希。
 	MD5         string   `json:"md5"`
 	Size        int64    `json:"size"`
 	MemberCount int      `json:"member_count"`
 	Reclaimable int64    `json:"reclaimable"`
 	CreatedAt   int64    `json:"created_at"`
 	Members     []string `json:"members,omitempty"`
+	// MemberInfos 与 Members 一一对应，额外带修改时间。渲染与默认保留项
+	// 都以它为准；Members 保留给清理接口用（keep/remove 传的是路径）。
+	MemberInfos []DupMember `json:"member_infos,omitempty"`
 }
 
 // JobState 表示后台任务的运行状态。

@@ -115,6 +115,7 @@ CREATE INDEX IF NOT EXISTS idx_dup_group_reclaim ON dup_group(reclaimable DESC);
 CREATE TABLE IF NOT EXISTS dup_member (
 	group_id TEXT NOT NULL,
 	path     TEXT NOT NULL,
+	mtime    INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (group_id, path)
 );
 CREATE INDEX IF NOT EXISTS idx_dup_member_path ON dup_member(path);
@@ -156,6 +157,27 @@ func (d *DB) migrate() error {
 	}
 	if err := d.migrateFileHash(); err != nil {
 		return err
+	}
+	if err := d.migrateDupMember(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// migrateDupMember 给老库的 dup_member 补上 mtime 列。
+//
+// 结果页要按「保留时间最早的一份」给默认值，这个判断需要成员的修改时间。
+// 存在 dup_member 里而不是实时 stat：一是扫到 2 万条成员时逐个 stat 在
+// ntfs-3g 上要几十秒，二是列表翻页只需要时间戳，没必要碰文件。
+func (d *DB) migrateDupMember() error {
+	existing, err := d.columns("dup_member")
+	if err != nil {
+		return err
+	}
+	if !existing["mtime"] {
+		if _, err := d.Exec(`ALTER TABLE dup_member ADD COLUMN mtime INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add column dup_member.mtime: %w", err)
+		}
 	}
 	return nil
 }

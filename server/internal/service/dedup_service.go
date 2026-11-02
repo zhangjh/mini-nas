@@ -843,20 +843,29 @@ func (s *DedupService) moveToTrash(abs, virtual, ts string) error {
 }
 
 // newDupGroup 把同一指纹下的成员组装成一个重复组。
+//
+// 成员按路径字典序排列，Members 与 MemberInfos 必须同序——前者给清理接口用，
+// 后者给界面渲染用，顺序不一致会让「保留哪一份」的默认值指到别的文件。
 func newDupGroup(hash string, members []scanEntry) model.DupGroup {
-	paths := make([]string, 0, len(members))
-	for _, m := range members {
+	sorted := make([]scanEntry, len(members))
+	copy(sorted, members)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].virtual < sorted[j].virtual })
+
+	paths := make([]string, 0, len(sorted))
+	infos := make([]model.DupMember, 0, len(sorted))
+	for _, m := range sorted {
 		paths = append(paths, m.virtual)
+		infos = append(infos, model.DupMember{Path: m.virtual, MTime: m.mtime})
 	}
-	sort.Strings(paths)
 	return model.DupGroup{
 		ID:          uuid.NewString(),
 		MD5:         hash,
-		Size:        members[0].size,
-		MemberCount: len(members),
-		Reclaimable: members[0].size * int64(len(members)-1),
+		Size:        sorted[0].size,
+		MemberCount: len(sorted),
+		Reclaimable: sorted[0].size * int64(len(sorted)-1),
 		CreatedAt:   time.Now().UnixMilli(),
 		Members:     paths,
+		MemberInfos: infos,
 	}
 }
 

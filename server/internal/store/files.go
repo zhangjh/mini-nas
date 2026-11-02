@@ -347,7 +347,7 @@ func (d *DB) ReplaceGroups(groups []model.DupGroup) error {
 	}
 	defer stmtGroup.Close()
 
-	stmtMember, err := tx.Prepare(`INSERT INTO dup_member (group_id, path) VALUES (?, ?)`)
+	stmtMember, err := tx.Prepare(`INSERT INTO dup_member (group_id, path, mtime) VALUES (?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -357,8 +357,18 @@ func (d *DB) ReplaceGroups(groups []model.DupGroup) error {
 		if _, err := stmtGroup.Exec(g.ID, g.MD5, g.Size, g.MemberCount, g.Reclaimable, g.CreatedAt); err != nil {
 			return fmt.Errorf("insert dup_group: %w", err)
 		}
+		// 以 MemberInfos 为准；只有它带 mtime，而默认保留项要靠 mtime 判断。
+		// Members 是兼容路径，仅在调用方没填 MemberInfos 时兜底。
+		if len(g.MemberInfos) > 0 {
+			for _, m := range g.MemberInfos {
+				if _, err := stmtMember.Exec(g.ID, normPath(m.Path), m.MTime); err != nil {
+					return fmt.Errorf("insert dup_member: %w", err)
+				}
+			}
+			continue
+		}
 		for _, m := range g.Members {
-			if _, err := stmtMember.Exec(g.ID, normPath(m)); err != nil {
+			if _, err := stmtMember.Exec(g.ID, normPath(m), 0); err != nil {
 				return fmt.Errorf("insert dup_member: %w", err)
 			}
 		}
@@ -415,14 +425,20 @@ func (d *DB) ListGroups(page, pageSize int, minReclaim int64) ([]model.DupGroup,
 			return nil, 0, err
 		}
 		for i := range groups {
-			groups[i].Members = members[groups[i].ID]
+			infos := members[groups[i].ID]
+			groups[i].MemberInfos = infos
+			paths := make([]string, len(infos))
+			for j, m := range infos {
+				paths[j] = m.Path
+			}
+			groups[i].Members = paths
 		}
 	}
 	return groups, total, nil
 }
 
-func (d *DB) groupMembers(ids []string) (map[string][]string, error) {
-	query := `SELECT group_id, path FROM dup_member WHERE group_id IN (` + placeholders(len(ids)) + `) ORDER BY path`
+func (d *DB) groupMembers(ids []string) (map[string][]model.DupMember, error) {
+	query := `SELECT group_id, path, mtime FROM dup_member WHERE group_id IN (` + placeholders(len(ids)) + `) ORDER BY path`
 	args := make([]any, len(ids))
 	for i, id := range ids {
 		args[i] = id
@@ -434,13 +450,16 @@ func (d *DB) groupMembers(ids []string) (map[string][]string, error) {
 	}
 	defer rows.Close()
 
-	out := make(map[string][]string, len(ids))
+	out := make(map[string][]model.DupMember, len(ids))
 	for rows.Next() {
-		var gid, path string
-		if err := rows.Scan(&gid, &path); err != nil {
+		var (
+			gid   string
+			m     model.DupMember
+		)
+		if err := rows.Scan(&gid, &m.Path, &m.MTime); err != nil {
 			return nil, err
 		}
-		out[gid] = append(out[gid], path)
+		out[gid] = append(out[gid], m)
 	}
 	return out, rows.Err()
 }
