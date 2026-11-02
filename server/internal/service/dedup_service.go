@@ -124,6 +124,13 @@ type scanEntry struct {
 // 同一时间只允许一个扫描任务：并发扫描会互相覆盖分组结果，且会把磁盘 IO 打满。
 // 若已有任务在跑，直接返回该任务，调用方无需区分「新建」与「复用」。
 func (s *DedupService) StartScan(roots []string) (*model.Job, error) {
+	// 先解析范围再建任务：路径写错属于调用方错误，应该同步返回 400，
+	// 而不是先落一个任务、再让它几毫秒后变成 FAILED。
+	dirs, err := s.scanRoots(roots)
+	if err != nil {
+		return nil, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -154,7 +161,7 @@ func (s *DedupService) StartScan(roots []string) (*model.Job, error) {
 			s.mu.Unlock()
 			cancel()
 		}()
-		if err := s.runScan(ctx, job.ID, roots); err != nil {
+		if err := s.runScan(ctx, job.ID, dirs); err != nil {
 			log.Printf("dedup scan %s failed: %v", job.ID, err)
 			_ = s.db.FailJob(job.ID, err.Error())
 		}
@@ -207,12 +214,12 @@ func (s *DedupService) ListGroups(page, pageSize int, minReclaim int64) ([]model
 }
 
 // runScan 是扫描主流程。
-func (s *DedupService) runScan(ctx context.Context, jobID string, roots []string) error {
+func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoot) error {
 	if err := s.db.SetJobState(jobID, model.JobRunning, "扫描目录"); err != nil {
 		return err
 	}
 
-	entries, err := s.collect(roots, func(n int) {
+	entries, err := s.collect(dirs, func(n int) {
 		_ = s.db.UpdateJobProgress(jobID, int64(n), 0, fmt.Sprintf("已发现 %d 个文件", n))
 	})
 	if err != nil {
@@ -315,12 +322,7 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, roots []string
 //
 // 服务端自身的缓存目录（缩略图、回收站、模型）必须排除，否则会把
 // 自己产生的文件也算进重复统计。
-func (s *DedupService) collect(roots []string, onProgress func(int)) ([]scanEntry, error) {
-	scanDirs, err := s.scanRoots(roots)
-	if err != nil {
-		return nil, err
-	}
-
+func (s *DedupService) collect(scanDirs []scanRoot, onProgress func(int)) ([]scanEntry, error) {
 	var (
 		entries []scanEntry
 		mu      sync.Mutex
