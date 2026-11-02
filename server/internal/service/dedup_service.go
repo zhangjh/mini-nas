@@ -245,11 +245,13 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 	_ = s.db.UpdateJobProgress(jobID, 0, total, "计算内容指纹")
 
 	var (
-		done  atomic.Int64
-		phase atomic.Int32 // 1=部分哈希，2=全量校验
+		done     atomic.Int64
+		totalNow atomic.Int64 // 阶段二会换一套分母，用原子量避免与上报协程竞态
+		phase    atomic.Int32 // 1=部分哈希，2=全量校验
 		// results 只在主协程追加，不需要锁。
 		results []model.DupGroup
 	)
+	totalNow.Store(total)
 
 	// 进度上报放在独立协程，按固定节拍写库。
 	//
@@ -273,11 +275,11 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 			case <-stopReport:
 				return
 			case <-t.C:
-				msg := fmt.Sprintf("已计算 %d/%d", done.Load(), total)
+				msg := fmt.Sprintf("计算内容指纹 %d/%d", done.Load(), totalNow.Load())
 				if phase.Load() == 2 {
-					msg = "校验重复内容（全量哈希）"
+					msg = fmt.Sprintf("校验重复内容（全量哈希）%d/%d", done.Load(), totalNow.Load())
 				}
-				_ = s.db.UpdateJobProgress(jobID, done.Load(), total, msg)
+				_ = s.db.UpdateJobProgress(jobID, done.Load(), totalNow.Load(), msg)
 			}
 		}
 	}()
@@ -313,9 +315,13 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 	}
 
 	if len(verify) > 0 {
+		// 换一套分母：阶段二的文件数远小于阶段一，沿用原分母会让进度条
+		// 一直停在 100% 不动，用户无法判断是在跑还是卡死。
 		phase.Store(int32(2))
-		_ = s.db.UpdateJobProgress(jobID, done.Load(), total, "校验重复内容")
-		for hash, members := range s.groupByHash(ctx, verify, false, nil) {
+		done.Store(0)
+		totalNow.Store(int64(len(verify)))
+		_ = s.db.UpdateJobProgress(jobID, 0, int64(len(verify)), "校验重复内容（全量哈希）")
+		for hash, members := range s.groupByHash(ctx, verify, false, &done) {
 			if len(members) < 2 {
 				continue
 			}
@@ -327,11 +333,7 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 		return ctx.Err()
 	}
 
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-
-	// 先停上报再写终态，否则最后一条「已计算 x/y」可能覆盖「完成，发现 N 组」。
+	// 先停上报再写终态，否则最后一条「计算内容指纹 x/y」可能覆盖「完成，发现 N 组」。
 	stopReporting()
 
 	sort.Slice(results, func(i, j int) bool {
@@ -342,7 +344,7 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 	}
 
 	// 扫描顺带刷新了指纹表（见 groupByHash），上传去重可直接复用。
-	_ = s.db.UpdateJobProgress(jobID, total, total,
+	_ = s.db.UpdateJobProgress(jobID, totalNow.Load(), totalNow.Load(),
 		fmt.Sprintf("完成，发现 %d 组重复", len(results)))
 	return s.db.SetJobState(jobID, model.JobDone,
 		fmt.Sprintf("扫描完成：%d 组重复，可释放 %s", len(results), humanBytes(sumReclaimable(results))))

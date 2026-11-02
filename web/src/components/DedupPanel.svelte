@@ -301,7 +301,7 @@
     {#if running}
       <div class="progress">
         <div class="bar" style="width: {percent}%"></div>
-        <span class="progress-text">{job.message || '扫描中'} · {job.done}/{job.total}</span>
+        <span class="progress-text">{job.message || '扫描中'} · {percent.toFixed(0)}%</span>
       </div>
     {/if}
 
