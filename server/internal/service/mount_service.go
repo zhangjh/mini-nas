@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,9 @@ type MountService struct {
 	mounts   []model.Mount
 	filePath string
 }
+
+// ErrInvalidMountName 表示挂载点名称不能安全地参与虚拟路径解析。
+var ErrInvalidMountName = errors.New("invalid mount name")
 
 func NewMountService(dbDir string) *MountService {
 	os.MkdirAll(dbDir, 0755)
@@ -107,6 +111,10 @@ func (s *MountService) GetByPath(absPath string) *model.Mount {
 }
 
 func (s *MountService) Add(name, path string) (*model.Mount, error) {
+	if !validMountName(name) {
+		return nil, ErrInvalidMountName
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -179,7 +187,7 @@ func (s *MountService) save() {
 	os.WriteFile(s.filePath, data, 0644)
 }
 
-// resolveMount extracts the mount name and relative path from a virtual path.
+// ResolveMount extracts the mount name and relative path from a virtual path.
 // e.g. "照片/DSC001.jpg" → mount="照片", rel="DSC001.jpg"
 // e.g. "" → mount="", rel=""
 func (s *MountService) ResolveMount(virtualPath string) (*model.Mount, string, string) {
@@ -188,6 +196,13 @@ func (s *MountService) ResolveMount(virtualPath string) (*model.Mount, string, s
 	}
 
 	parts := splitPath(virtualPath)
+	if len(parts) == 0 {
+		// 归一化后没有任何有效段（"/"、"files/.." 之类）。这类路径以前会
+		// 直接 parts[0] 越界 panic，被 recover 兜成 500；统一当作「不属于任何
+		// 挂载点」，调用方按 ErrMountNotFound 回 400 即可。
+		return nil, "", ""
+	}
+
 	mountName := parts[0]
 	var rel string
 	if len(parts) > 1 {
@@ -199,6 +214,20 @@ func (s *MountService) ResolveMount(virtualPath string) (*model.Mount, string, s
 		return nil, mountName, rel
 	}
 	return mount, mountName, rel
+}
+
+// validMountName 校验挂载点名称。
+//
+// 名称是虚拟路径的第一段，必须能安全地参与路径拼接：含分隔符会让
+// splitPath 解析错位，"." 和 ".." 则与路径归一化语义冲突。
+func validMountName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	return true
 }
 
 func splitPath(p string) []string {

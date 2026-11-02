@@ -178,15 +178,24 @@ export function deleteFile(path) {
   })
 }
 
+// 批量删除，返回逐项结果 { deleted, skipped, failed, items: [{ source, status, reason }] }。
+export function deleteFiles(paths) {
+  return request('POST', '/file/batch-delete', {
+    body: JSON.stringify({ paths })
+  })
+}
+
 export function renameFile(path, newName) {
   return request('PUT', '/file/rename', {
     body: JSON.stringify({ path, new_name: newName })
   })
 }
 
-export function moveFiles(paths, dest) {
+// conflict: 'rename' | 'skip' | 'overwrite'，目标已存在同名项时的处理策略。
+// 返回逐项结果 { moved, skipped, failed, items: [{ source, dest, status, reason }] }。
+export function moveFiles(paths, dest, conflict = 'rename') {
   return request('POST', '/file/move', {
-    body: JSON.stringify({ paths, dest })
+    body: JSON.stringify({ paths, dest, conflict })
   })
 }
 

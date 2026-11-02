@@ -3,8 +3,10 @@
   import { thumbUrl } from '../lib/api.js'
 
   export let files = []
+  export let selected = new Set()
   const dispatch = createEventDispatcher()
   let contextMenu = null
+  let longPressTimer
 
   function isImage(name) {
     return /\.(jpg|jpeg|png|gif|webp|bmp)$/i.test(name)
@@ -29,17 +31,32 @@
     e.preventDefault()
     contextMenu = { x: e.clientX, y: e.clientY, item }
   }
+
+  // 移动端没有 Ctrl/右键，长按进入多选是唯一自然的入口。
+  function handleTouchStart(item) {
+    longPressTimer = setTimeout(() => dispatch('select', item), 500)
+  }
+  function handleTouchEnd() {
+    clearTimeout(longPressTimer)
+  }
 </script>
 
 <div class="grid">
   {#each files as item}
     <div
       class="grid-item"
+      class:selected={selected.has(item.path)}
       on:click={() => handleClick(item)}
       on:contextmenu={e => handleContextMenu(e, item)}
+      on:touchstart={() => handleTouchStart(item)}
+      on:touchend={handleTouchEnd}
+      on:touchmove={handleTouchEnd}
       role="button"
       tabindex="0"
     >
+      <div class="grid-check" class:visible={selected.has(item.path)} on:click|stopPropagation={() => dispatch('select', item)}>
+        <input type="checkbox" checked={selected.has(item.path)} readonly tabindex="-1" />
+      </div>
       <div class="grid-thumb">
         {#if item.is_dir}
           <div class="dir-icon">
@@ -76,7 +93,8 @@
     {/if}
     <button on:click={() => { dispatch('download', contextMenu.item.path); contextMenu = null }}>下载</button>
     <button on:click={() => { dispatch('rename', contextMenu.item.path); contextMenu = null }}>重命名</button>
-    <button class="danger" on:click={() => { if (confirm('确认删除?')) { dispatch('delete', contextMenu.item.path); } contextMenu = null }}>删除</button>
+    <button on:click={() => { dispatch('move', contextMenu.item); contextMenu = null }}>移动到…</button>
+    <button class="danger" on:click={() => { dispatch('delete', contextMenu.item.path); contextMenu = null }}>删除</button>
   </div>
   <div class="context-overlay" on:click={() => contextMenu = null} />
 {/if}
@@ -90,6 +108,7 @@
   }
 
   .grid-item {
+    position: relative;
     border-radius: 8px;
     overflow: hidden;
     cursor: pointer;
@@ -101,6 +120,26 @@
     transform: translateY(-2px);
     box-shadow: var(--shadow);
   }
+  .grid-item.selected {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25);
+  }
+
+  .grid-check {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    z-index: 2;
+    display: flex;
+    padding: 2px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.9);
+    opacity: 0;
+    transition: opacity 0.15s;
+  }
+  .grid-check.visible,
+  .grid-item:hover .grid-check { opacity: 1; }
+  .grid-check input { cursor: pointer; width: 15px; height: 15px; margin: 0; }
 
   .grid-thumb {
     aspect-ratio: 1;
@@ -174,5 +213,6 @@
       gap: 6px;
       padding: 6px;
     }
+    .grid-check { opacity: 1; }
   }
 </style>

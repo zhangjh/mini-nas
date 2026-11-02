@@ -74,6 +74,7 @@ func NewRouter(d Deps) http.Handler {
 		r.Put("/file/rename", fileH.Rename)
 		r.Post("/file/move", fileH.Move)
 		r.Post("/file/copy", fileH.Copy)
+		r.Post("/file/batch-delete", fileH.BatchDelete)
 		r.Delete("/file", fileH.Delete)
 
 		r.Get("/system/dirs", fileH.ListSystemDirs)

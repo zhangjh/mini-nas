@@ -104,6 +104,26 @@ func (s *FileService) mountPath(m *model.Mount, rel string) string {
 	return s.hostPath(p)
 }
 
+// safeAbs 把虚拟路径解析为可安全操作的绝对路径，并断言它仍落在挂载点内。
+//
+// 目前的路径规范化（splitPath 先做 Clean）已经让相对路径不可能包含 ".."，
+// 但那是实现细节而不是接口契约。删除、改名、移动都是不可逆操作，所以在
+// 真正落盘之前再做一次显式断言：一旦将来规范化逻辑被改动，越界请求会在这里
+// 被拒绝（400），而不是落到 os.RemoveAll 上。
+func (s *FileService) safeAbs(virtualPath string) (abs, rel string, err error) {
+	mount, _, rel := s.mountSvc.ResolveMount(virtualPath)
+	if mount == nil {
+		return "", "", ErrMountNotFound
+	}
+
+	root := s.mountPath(mount, "")
+	abs = s.mountPath(mount, rel)
+	if !isWithin(root, abs) {
+		return "", "", ErrPathEscape
+	}
+	return abs, rel, nil
+}
+
 // lockKey 返回用于文件锁的绝对路径键
 func (s *FileService) lockKey(virtualPath string) string {
 	mount, _, rel := s.mountSvc.ResolveMount(virtualPath)
@@ -398,88 +418,132 @@ func (s *FileService) ListTree(virtualPath string) ([]model.FileInfo, error) {
 }
 
 func (s *FileService) Mkdir(virtualPath string) error {
-	mount, _, rel := s.mountSvc.ResolveMount(virtualPath)
-	if mount == nil {
-		return ErrMountNotFound
+	abs, _, err := s.safeAbs(virtualPath)
+	if err != nil {
+		return err
 	}
-	return os.MkdirAll(s.mountPath(mount, rel), 0755)
+	return os.MkdirAll(abs, 0755)
 }
 
+// ErrMountRootProtected 表示试图删除挂载点根目录本身。
+//
+// 根视图列出的每一行都是一个挂载点，前端把它当普通目录渲染了删除按钮；
+// 若不拦截，path="files" 会解析到挂载目录的绝对路径并整棵 RemoveAll，
+// 相当于把整个挂载盘清空。
+var ErrMountRootProtected = errors.New("cannot delete a mount root")
+
 func (s *FileService) Delete(virtualPath string) error {
-	mount, _, rel := s.mountSvc.ResolveMount(virtualPath)
-	if mount == nil {
-		return ErrMountNotFound
+	abs, rel, err := s.safeAbs(virtualPath)
+	if err != nil {
+		return err
 	}
-	return os.RemoveAll(s.mountPath(mount, rel))
+	if rel == "" || rel == "." {
+		return ErrMountRootProtected
+	}
+	return os.RemoveAll(abs)
+}
+
+// DeleteReport 是批量删除的逐项结果汇总。
+//
+// 计数结构与移动保持一致（部分成功语义），但字段名用 deleted：
+// 「删除成功」和「移动成功」在调用方看来是两件事，混用会让前端提示变含糊。
+type DeleteReport struct {
+	Deleted int            `json:"deleted"`
+	Skipped int            `json:"skipped"`
+	Failed  int            `json:"failed"`
+	Items   []TransferItem `json:"items"`
+}
+
+// DeleteMany 批量删除虚拟路径，逐项返回结果。
+//
+// 单项失败不中断整批。不存在的路径记为 skipped 而非 failed：重复删除的
+// 期望结果本来就是「它不在了」，报错只会让批量操作看起来失败。
+func (s *FileService) DeleteMany(paths []string) *DeleteReport {
+	report := &DeleteReport{Items: make([]TransferItem, 0, len(paths))}
+	for _, p := range paths {
+		item := TransferItem{Source: p}
+		abs, rel, err := s.safeAbs(p)
+
+		switch {
+		case errors.Is(err, ErrMountNotFound):
+			item.Status, item.Reason = StatusFailed, "路径不属于任何挂载点"
+		case errors.Is(err, ErrPathEscape):
+			item.Status, item.Reason = StatusFailed, "路径越出了挂载点范围"
+		case err != nil:
+			item.Status, item.Reason = StatusFailed, err.Error()
+		case rel == "" || rel == ".":
+			item.Status, item.Reason = StatusFailed, "不能删除挂载点本身"
+		default:
+			if _, statErr := os.Lstat(abs); statErr != nil {
+				item.Status, item.Reason = StatusSkipped, "路径不存在"
+			} else if rmErr := os.RemoveAll(abs); rmErr != nil {
+				item.Status, item.Reason = StatusFailed, rmErr.Error()
+			} else {
+				item.Status = StatusDeleted
+			}
+		}
+
+		switch item.Status {
+		case StatusDeleted:
+			report.Deleted++
+		case StatusSkipped:
+			report.Skipped++
+		default:
+			report.Failed++
+		}
+		report.Items = append(report.Items, item)
+	}
+	return report
 }
 
 func (s *FileService) Rename(oldPath, newPath string) error {
-	oldMount, _, oldRel := s.mountSvc.ResolveMount(oldPath)
-	newMount, _, newRel := s.mountSvc.ResolveMount(newPath)
-	if oldMount == nil || newMount == nil {
-		return ErrMountNotFound
+	oldAbs, oldRel, err := s.safeAbs(oldPath)
+	if err != nil {
+		return err
+	}
+	newAbs, newRel, err := s.safeAbs(newPath)
+	if err != nil {
+		return err
+	}
+	if oldRel == "" || newRel == "" {
+		return ErrMountRootProtected
 	}
 
-	oldAbs := s.mountPath(oldMount, oldRel)
-	newAbs := s.mountPath(newMount, newRel)
-	dir := filepath.Dir(newAbs)
-	os.MkdirAll(dir, 0755)
-
+	os.MkdirAll(filepath.Dir(newAbs), 0755)
 	return os.Rename(oldAbs, newAbs)
 }
 
-func (s *FileService) Move(paths []string, destDir string) error {
-	destMount, _, destRel := s.mountSvc.ResolveMount(destDir)
-	if destMount == nil {
-		return fmt.Errorf("destination %w", ErrMountNotFound)
-	}
-	destAbs := s.mountPath(destMount, destRel)
-	os.MkdirAll(destAbs, 0755)
-
-	for _, p := range paths {
-		mount, _, rel := s.mountSvc.ResolveMount(p)
-		if mount == nil {
-			continue
-		}
-		src := s.mountPath(mount, rel)
-		dst := filepath.Join(destAbs, filepath.Base(rel))
-		if err := os.Rename(src, dst); err != nil {
-			return err
-		}
-	}
-	return nil
+// Move 把一批虚拟路径移动到 destDir，返回逐项结果。
+//
+// 只有目标目录不可用才返回 error；单个条目失败体现在 report 里，
+// 调用方（API 层）据此继续做指纹/缩略图/索引的失效处理。
+func (s *FileService) Move(paths []string, destDir string, policy ConflictPolicy) (*TransferReport, error) {
+	return s.transfer(paths, destDir, policy, opMove)
 }
 
+// Copy 把一批虚拟路径复制到 destDir。
+//
+// 保持历史语义（同名覆盖、遇到错误即中止）以兼容既有客户端；
+// 需要逐项结果或别的冲突策略时直接用 transfer。
 func (s *FileService) Copy(srcPaths []string, destDir string) error {
-	destMount, _, destRel := s.mountSvc.ResolveMount(destDir)
-	if destMount == nil {
-		return fmt.Errorf("destination %w", ErrMountNotFound)
+	report, err := s.transfer(srcPaths, destDir, ConflictOverwrite, opCopy)
+	if err != nil {
+		return err
 	}
-	destAbs := s.mountPath(destMount, destRel)
-	os.MkdirAll(destAbs, 0755)
-
-	for _, p := range srcPaths {
-		mount, _, rel := s.mountSvc.ResolveMount(p)
-		if mount == nil {
-			continue
+	for _, item := range report.Items {
+		if item.Status == StatusFailed {
+			return errors.New(item.Reason)
 		}
-		src := s.mountPath(mount, rel)
-		dst := filepath.Join(destAbs, filepath.Base(rel))
-		if err := copyPath(src, dst); err != nil {
-			return err
-		}
-		s.notifyWrite(virtualJoin(destDir, filepath.Base(rel)))
 	}
 	return nil
 }
 
 func (s *FileService) WriteFile(virtualPath string, reader io.Reader) (int64, error) {
-	mount, _, rel := s.mountSvc.ResolveMount(virtualPath)
-	if mount == nil {
-		return 0, ErrMountNotFound
+	abs, _, err := s.safeAbs(virtualPath)
+	if err != nil {
+		return 0, err
 	}
 
-	abs := s.mountPath(mount, rel)
 	dir := filepath.Dir(abs)
 	os.MkdirAll(dir, 0755)
 
@@ -525,12 +589,11 @@ type PendingWrite struct {
 
 // StageFile 把 reader 的内容写入目标路径同目录下的临时文件，并计算 MD5。
 func (s *FileService) StageFile(virtualPath string, reader io.Reader) (*PendingWrite, error) {
-	mount, _, rel := s.mountSvc.ResolveMount(virtualPath)
-	if mount == nil {
-		return nil, ErrMountNotFound
+	abs, _, err := s.safeAbs(virtualPath)
+	if err != nil {
+		return nil, err
 	}
 
-	abs := s.mountPath(mount, rel)
 	if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
 		return nil, err
 	}

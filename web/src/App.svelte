@@ -4,8 +4,8 @@
     sortBy, sortDesc, viewMode, selectedFiles, showUpload, showNewFolder,
     previewFile, searchQuery, searchResults, showSettings, notify } from './lib/stores.js'
   import { setToken, getToken, listFiles, login as apiLogin,
-    register as apiRegister, mkdir, deleteFile, renameFile, uploadFile, downloadFile,
-    searchFiles, healthCheck, setOnAuthError } from './lib/api.js'
+    register as apiRegister, mkdir, deleteFile, deleteFiles, renameFile, uploadFile, downloadFile,
+    moveFiles, searchFiles, healthCheck, setOnAuthError } from './lib/api.js'
   import LoginForm from './components/LoginForm.svelte'
   import Breadcrumb from './components/Breadcrumb.svelte'
   import FileList from './components/FileList.svelte'
@@ -15,6 +15,8 @@
   import StorageSettings from './components/StorageSettings.svelte'
   import SemanticSearch from './components/SemanticSearch.svelte'
   import DedupPanel from './components/DedupPanel.svelte'
+  import SelectionBar from './components/SelectionBar.svelte'
+  import MoveDialog from './components/MoveDialog.svelte'
 
   let authed = false
   let loading = true
@@ -26,6 +28,8 @@
   let showSemantic = false
   let semanticSeed = ''
   let showDedup = false
+  // 移动对话框：moveTargets 为待移动条目，空数组表示未打开。
+  let moveTargets = []
 
   isAuthenticated.subscribe(v => authed = v)
 
@@ -146,7 +150,16 @@
     }
   }
 
+  // 删除的确认集中在这里：列表行按钮、右键菜单、预览面板都会走到同一个入口，
+  // 避免各组件各写一套提示（有的写、有的漏写——行内垃圾桶按钮此前就是直删）。
   async function handleDelete(path) {
+    const item = [...$files, ...$searchResults].find(f => f.path === path)
+    const name = path.split('/').pop()
+    const message = item?.is_dir
+      ? `确认删除目录「${name}」？其中的所有内容都会被一并删除，且不可恢复。`
+      : `确认删除「${name}」？此操作不可恢复。`
+    if (!confirm(message)) return
+
     try {
       await deleteFile(path)
       notify('已删除', 'success')
@@ -187,6 +200,8 @@
       return
     }
     searchActive = true
+    // 搜索结果视图不提供多选；不清空的话批量操作会指向当前不可见的条目。
+    $selectedFiles = new Set()
     clearTimeout(searchTimer)
     searchTimer = setTimeout(async () => {
       try {
@@ -225,6 +240,66 @@
       return new Set(all)
     })()
   }
+
+  // 当前视图下被选中的完整条目（需要 is_dir/name，不能只用路径集合）。
+  function selectedItems() {
+    const source = searchActive ? $searchResults : $files
+    return source.filter(f => $selectedFiles.has(f.path))
+  }
+
+  function openMove(items) {
+    if (!items.length) return
+    moveTargets = items
+  }
+
+  // 批量搬运是「部分成功」语义，结果必须逐项汇报，不能只说「成功」或「失败」。
+  async function handleMoved(event) {
+    const report = event.detail || {}
+    moveTargets = []
+    $selectedFiles = new Set()
+
+    const { moved = 0, skipped = 0, failed = 0, items = [] } = report
+    if (failed > 0) {
+      const first = items.find(i => i.status === 'failed')
+      notify(`移动完成：成功 ${moved} 项，跳过 ${skipped} 项，失败 ${failed} 项${first ? `（${first.reason}）` : ''}`, 'error')
+    } else if (moved === 0) {
+      notify(`未移动任何文件：${skipped} 项已跳过`, 'info')
+    } else {
+      notify(`已移动 ${moved} 项${skipped ? `，跳过 ${skipped} 项` : ''}`, 'success')
+    }
+    loadDir()
+  }
+
+  // 批量删除走服务端单次请求，逐项结果汇总后一次性提示。
+  async function handleBatchDelete() {
+    const items = selectedItems()
+    if (!items.length) return
+    if (!confirm(`确认删除选中的 ${items.length} 项？目录会连同内容一并删除，且不可恢复。`)) return
+
+    try {
+      const report = await deleteFiles(items.map(i => i.path))
+      const { deleted = 0, skipped = 0, failed = 0, items: results = [] } = report || {}
+      if (failed > 0) {
+        const first = results.find(i => i.status === 'failed')
+        notify(`删除完成：成功 ${deleted} 项，跳过 ${skipped} 项，失败 ${failed} 项${first ? `（${first.reason}）` : ''}`, 'error')
+      } else {
+        notify(`已删除 ${deleted} 项${skipped ? `，${skipped} 项已不存在` : ''}`, 'success')
+      }
+      $selectedFiles = new Set()
+      loadDir()
+    } catch (e) {
+      notify(e.message, 'error')
+    }
+  }
+
+  // 复选框的半选态只能通过 DOM 属性设置，Svelte 没有对应的绑定语法。
+  function indeterminate(node, value) {
+    node.indeterminate = value
+    return { update: v => { node.indeterminate = v } }
+  }
+
+  $: allSelected = $files.length > 0 && $files.every(f => $selectedFiles.has(f.path))
+  $: partlySelected = $selectedFiles.size > 0 && !allSelected
 </script>
 
 {#if loading}
@@ -314,6 +389,15 @@
     </div>
 
     <div class="sort-bar">
+      <label class="select-all" title="全选 / 取消全选">
+        <input
+          type="checkbox"
+          checked={allSelected}
+          use:indeterminate={partlySelected}
+          on:change={handleSelectAll}
+          disabled={$files.length === 0}
+        />
+      </label>
       <button class="sort-btn" class:active={$sortBy === 'name'} on:click={() => handleSort('name')}>
         名称 {$sortBy === 'name' ? ($sortDesc ? '↑' : '↓') : ''}
       </button>
@@ -325,6 +409,17 @@
       </button>
       <span class="file-count">{$totalFiles} 个项目</span>
     </div>
+
+    {#if $selectedFiles.size > 0}
+      <SelectionBar
+        count={$selectedFiles.size}
+        {allSelected}
+        on:selectall={handleSelectAll}
+        on:move={() => openMove(selectedItems())}
+        on:delete={handleBatchDelete}
+        on:clear={() => $selectedFiles = new Set()}
+      />
+    {/if}
 
     <main class="content">
       {#if $isLoading}
@@ -342,6 +437,7 @@
             on:download={e => downloadFile(e.detail)}
             on:delete={e => handleDelete(e.detail)}
             on:similar={e => openSemantic(e.detail)}
+            on:move={e => openMove([e.detail])}
             on:rename={e => { const n = prompt('新名称:', e.detail.split('/').pop()); if (n) handleRename(e.detail, n) }}
           />
         </div>
@@ -356,11 +452,14 @@
       {:else if $viewMode === 'grid'}
         <FileGrid
           files={$files}
+          selected={$selectedFiles}
           on:navigate={e => handleNavigate(e.detail)}
           on:preview={e => handlePreview(e.detail)}
           on:download={e => downloadFile(e.detail)}
           on:delete={e => handleDelete(e.detail)}
           on:similar={e => openSemantic(e.detail)}
+          on:select={e => handleSelect(e.detail)}
+          on:move={e => openMove([e.detail])}
           on:rename={e => { const n = prompt('新名称:', e.detail.split('/').pop()); if (n) handleRename(e.detail, n) }}
         />
       {:else}
@@ -372,6 +471,7 @@
           on:download={e => downloadFile(e.detail)}
           on:delete={e => handleDelete(e.detail)}
           on:rename={e => { const n = prompt('新名称:', e.detail.split('/').pop()); if (n) handleRename(e.detail, n) }}
+          on:move={e => openMove([e.detail])}
           on:select={e => handleSelect(e.detail)}
           on:selectall={handleSelectAll}
         />
@@ -411,6 +511,15 @@
   {#if showDedup}
     <DedupPanel
       on:close={() => { showDedup = false; loadDir() }}
+    />
+  {/if}
+
+  {#if moveTargets.length > 0}
+    <MoveDialog
+      items={moveTargets}
+      currentPath={$currentPath}
+      on:close={() => moveTargets = []}
+      on:moved={handleMoved}
     />
   {/if}
 {/if}
@@ -554,6 +663,19 @@
   }
   .sort-btn:hover { color: var(--text); background: rgba(0,0,0,0.05); }
   .sort-btn.active { color: var(--primary); font-weight: 600; }
+
+  .select-all {
+    display: flex;
+    align-items: center;
+    padding: 0 4px;
+  }
+  .select-all input {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    cursor: pointer;
+  }
+  .select-all input:disabled { cursor: default; opacity: 0.4; }
 
   .file-count {
     margin-left: auto;
