@@ -27,7 +27,11 @@ type DedupConfig struct {
 	Enabled bool `json:"enabled"`
 	// SkipUploadDuplicate 上传命中已有内容时跳过写入（仅登记虚拟条目）。
 	SkipUploadDuplicate bool `json:"skip_upload_duplicate"`
-	// LargeFileThreshold 超过该大小先做部分哈希预筛。
+	// LargeFileThreshold 已废弃，保留只为兼容旧配置文件。
+	//
+	// 预筛阈值现在统一用 PartialHashBytes：只有「大于预筛窗口」的文件才值得
+	// 两段式哈希。原先按 50MB 判断，导致 3MB 的照片全部走全量哈希，
+	// 1.4 万张要读 40GB。
 	LargeFileThreshold int64 `json:"large_file_threshold"`
 	// PartialHashBytes 部分哈希读取字节数。
 	PartialHashBytes int64 `json:"partial_hash_bytes"`

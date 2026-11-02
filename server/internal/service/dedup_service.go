@@ -22,7 +22,8 @@ const hashFlushBatch = 500
 
 // DedupOptions 控制重复扫描的行为。
 type DedupOptions struct {
-	// LargeFileThreshold 超过该大小的文件先做部分哈希预筛。
+	// LargeFileThreshold 已废弃：预筛改用 PartialHashBytes 作判据。
+	// 字段保留只为不破坏既有的 DedupOptions 字面量写法。
 	LargeFileThreshold int64
 	// PartialHashBytes 部分哈希读取的字节数。
 	PartialHashBytes int64
@@ -260,19 +261,26 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 		}
 
 		var hashed map[string][]scanEntry
-		if group[0].size > s.opts.LargeFileThreshold {
-			// 大文件：先按前 N 字节收敛，再对仍重复的做全量哈希。
+		if group[0].size > s.opts.PartialHashBytes {
+			// 两段式：先比前 N 字节，把「大小相同但内容不同」的绝大多数排除掉。
+			//
+			// 阈值是 PartialHashBytes 而不是 LargeFileThreshold：照片库里同尺寸
+			// 文件极多（连拍、同机型），全量哈希等于把整个库完整读一遍。前 64KB
+			// 就能把绝大多数候选分开，IO 量降到 1/50，判等仍由全量哈希负责。
 			partial := s.groupByHash(ctx, group, true, &done, report)
 			hashed = make(map[string][]scanEntry)
 			for _, sub := range partial {
 				if len(sub) < 2 {
 					continue
 				}
-				for k, v := range s.groupByHash(ctx, sub, false, &done, report) {
+				// 第二段不计数：done 的语义是「已处理候选数」，两段各计一次会让
+				// 进度超过 total。这一段只对少数仍重复的候选跑，量很小。
+				for k, v := range s.groupByHash(ctx, sub, false, nil, report) {
 					hashed[k] = v
 				}
 			}
 		} else {
+			// 小于预筛窗口时，部分哈希等于全量哈希，直接算一次。
 			hashed = s.groupByHash(ctx, group, false, &done, report)
 		}
 
@@ -498,7 +506,7 @@ func (s *DedupService) groupByHash(ctx context.Context, entries []scanEntry, par
 
 	out := make(map[string][]scanEntry)
 	pending := make([]model.FileHash, 0, hashFlushBatch)
-	var processed int64
+	lastReport := time.Now()
 
 	flush := func() {
 		if len(pending) == 0 {
@@ -526,10 +534,14 @@ func (s *DedupService) groupByHash(ctx context.Context, entries []scanEntry, par
 			}
 		}
 
-		processed++
-		done.Add(1)
-		if report != nil && processed%50 == 0 {
+		if done != nil {
+			done.Add(1)
+		}
+		// 进度按时间上报，不按条数：分组后每组常常只有两三个文件，
+		// 「每 50 条报一次」在小分组里永远不成立，界面会一直停在 0/N。
+		if report != nil && time.Since(lastReport) >= 300*time.Millisecond {
 			report()
+			lastReport = time.Now()
 		}
 	}
 	flush()

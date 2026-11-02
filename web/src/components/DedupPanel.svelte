@@ -315,13 +315,15 @@
     {#if loading}
       <div class="state"><div class="spinner"></div></div>
     {:else if groups.length === 0}
-      <div class="state">
-        {#if stats?.groups?.last_scan_at}
+      {#if running}
+        <div class="state">扫描进行中，结果会在完成后显示。</div>
+      {:else if stats?.groups?.last_scan_at}
+        <div class="state">
           没有重复文件。上次扫描：{new Date(stats.groups.last_scan_at).toLocaleString()}
-        {:else}
-          还没有扫描记录。选择范围后点「开始扫描」。
-        {/if}
-      </div>
+        </div>
+      {:else}
+        <div class="state">还没有扫描记录。选择范围后点「开始扫描」。</div>
+      {/if}
     {:else}
       <div class="result-head">
         共 {total} 组重复，当前第 {page}/{pageCount} 页
