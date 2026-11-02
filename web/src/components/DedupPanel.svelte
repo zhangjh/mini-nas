@@ -160,13 +160,23 @@
     return (g.members || []).filter(p => p !== keep)
   }
 
+  // 两种处理方式的可逆性差别很大，确认文案必须分开写：
+  // delete 进回收站，按原虚拟路径可以恢复；hardlink 是拿保留文件覆盖待删
+  // 路径，原数据当场消失，没有任何撤销入口。之前两种模式都写「回收站可恢复」，
+  // hardlink 下等于骗用户。
+  function modeTip(m) {
+    return m === 'delete'
+      ? '文件将移入回收站，可按原路径恢复。'
+      : '⚠️ 硬链接不可撤销：被合并的路径会直接指向保留文件的数据，原内容立即消失，回收站救不回来。'
+  }
+
   async function resolveGroup(g) {
     const keep = keepOf[g.id]
     const remove = removeList(g)
     if (!keep || remove.length === 0) return
 
     const label = mode === 'delete' ? '移入回收站' : '合并为硬链接'
-    if (!confirm(`将 ${remove.length} 个副本${label}，保留：\n${keep}\n\n回收站可恢复，确认执行？`)) return
+    if (!confirm(`将 ${remove.length} 个副本${label}，保留：\n${keep}\n\n${modeTip(mode)}\n\n确认执行？`)) return
 
     busy = g.id
     error = ''
@@ -198,7 +208,7 @@
     const label = mode === 'delete' ? '移入回收站' : '合并为硬链接'
     if (!confirm(
       `当前页 ${groups.length} 组重复，共 ${files} 个副本将被${label}，可释放 ${fmtSize(bytes)}。\n\n` +
-      `每组保留路径最短的一份。回收站可恢复。确认执行？`
+      `每组保留路径最短的一份。\n${modeTip(mode)}\n\n确认执行？`
     )) return
 
     busy = 'all'
