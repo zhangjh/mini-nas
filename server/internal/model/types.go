@@ -66,11 +66,21 @@ type APIResponse struct {
 // ---- 内容指纹与去重 ----
 
 // FileHash 记录某个虚拟路径文件的内容指纹。
+//
+// 两条链路写同一行，但语义不同，不能混用：
+//   - MD5 是**全量**指纹，由上传去重与清理前校验写入，可用于判定内容一致；
+//   - SampleHash 是**抽样**指纹，由去重扫描写入，只用于筛出候选，不可当作
+//     内容一致的证据。
+//
+// 分开存是必须的：上传去重拿全量 MD5 去查表，若表里混着抽样指纹，命中率
+// 会变成零（哈希空间不同），去重功能静默失效。
 type FileHash struct {
 	Path       string `json:"path"`
 	Size       int64  `json:"size"`
 	MTime      int64  `json:"mtime"`
 	MD5        string `json:"md5"`
+	SampleHash string `json:"sample_hash"`
+	SampleVer  int64  `json:"sample_ver"`
 	ComputedAt int64  `json:"computed_at"`
 }
 
@@ -89,7 +99,10 @@ type DedupSkip struct {
 
 // DupGroup 是一组内容完全相同（md5 与 size 均一致）的文件。
 type DupGroup struct {
-	ID          string   `json:"id"`
+	ID string `json:"id"`
+	// MD5 存的是扫描时算出的**抽样**指纹，只用于把文件归到同一组。
+	// 字段名沿用历史命名，不代表内容已做全量校验——真正的全量比对发生在
+	// 清理执行前（DedupService.Resolve），不要拿这个值当内容一致的证据。
 	MD5         string   `json:"md5"`
 	Size        int64    `json:"size"`
 	MemberCount int      `json:"member_count"`

@@ -100,6 +100,8 @@ func main() {
 	dedupOpts := service.DedupOptions{
 		LargeFileThreshold: cfg.Dedup.LargeFileThreshold,
 		PartialHashBytes:   cfg.Dedup.PartialHashBytes,
+		SamplePoints:       cfg.Dedup.SamplePoints,
+		SampleBytes:        cfg.Dedup.SampleBytes,
 		MaxScanFiles:       cfg.Dedup.MaxScanFiles,
 		HashWorkers:        cfg.Dedup.HashWorkers,
 		ExcludePaths:       excludedPaths(cfg),

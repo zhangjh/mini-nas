@@ -25,11 +25,20 @@ func normPath(p string) string {
 // ---- 内容指纹 ----
 
 // UpsertFileHash 写入或覆盖某个虚拟路径的内容指纹。
+//
+// 写的是**全量** MD5。文件大小或 mtime 变了说明内容可能已不同，此时顺带
+// 作废旧的抽样指纹，避免下次扫描复用一个过期的候选判据。
 func (d *DB) UpsertFileHash(h model.FileHash) error {
 	_, err := d.Exec(`
 		INSERT INTO file_hash (path, size, mtime, md5, computed_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(path) DO UPDATE SET
+			sample_hash = CASE
+				WHEN file_hash.size = excluded.size AND file_hash.mtime = excluded.mtime
+				THEN file_hash.sample_hash ELSE '' END,
+			sample_ver = CASE
+				WHEN file_hash.size = excluded.size AND file_hash.mtime = excluded.mtime
+				THEN file_hash.sample_ver ELSE 0 END,
 			size = excluded.size,
 			mtime = excluded.mtime,
 			md5 = excluded.md5,
@@ -56,6 +65,12 @@ func (d *DB) UpsertFileHashes(items []model.FileHash) error {
 		INSERT INTO file_hash (path, size, mtime, md5, computed_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(path) DO UPDATE SET
+			sample_hash = CASE
+				WHEN file_hash.size = excluded.size AND file_hash.mtime = excluded.mtime
+				THEN file_hash.sample_hash ELSE '' END,
+			sample_ver = CASE
+				WHEN file_hash.size = excluded.size AND file_hash.mtime = excluded.mtime
+				THEN file_hash.sample_ver ELSE 0 END,
 			size = excluded.size,
 			mtime = excluded.mtime,
 			md5 = excluded.md5,
@@ -73,12 +88,56 @@ func (d *DB) UpsertFileHashes(items []model.FileHash) error {
 	return tx.Commit()
 }
 
+// UpsertSampleHashes 批量写入抽样指纹（去重扫描阶段使用）。
+//
+// 只写 sample_hash / sample_ver，绝不触碰 md5。md5 列是全量指纹，由上传去重
+// 和清理前校验维护；被抽样结果覆盖会让上传去重拿全量哈希去匹配抽样哈希，
+// 命中率归零，去重功能静默失效。
+//
+// 文件大小或 mtime 变了，说明内容可能已经不同，旧的全量 md5 随之作废——此时
+// 主动清空，避免下次清理前校验复用到一个过期的全量指纹。
+func (d *DB) UpsertSampleHashes(items []model.FileHash) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.Prepare(`
+		INSERT INTO file_hash (path, size, mtime, md5, sample_hash, sample_ver, computed_at)
+		VALUES (?, ?, ?, '', ?, ?, ?)
+		ON CONFLICT(path) DO UPDATE SET
+			md5 = CASE
+				WHEN file_hash.size = excluded.size AND file_hash.mtime = excluded.mtime
+				THEN file_hash.md5 ELSE '' END,
+			size = excluded.size,
+			mtime = excluded.mtime,
+			sample_hash = excluded.sample_hash,
+			sample_ver = excluded.sample_ver,
+			computed_at = excluded.computed_at`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, h := range items {
+		if _, err := stmt.Exec(normPath(h.Path), h.Size, h.MTime, h.SampleHash, h.SampleVer, h.ComputedAt); err != nil {
+			return fmt.Errorf("upsert sample_hash %s: %w", h.Path, err)
+		}
+	}
+	return tx.Commit()
+}
+
 // GetFileHash 按虚拟路径读取指纹。
 func (d *DB) GetFileHash(path string) (*model.FileHash, error) {
 	var h model.FileHash
 	err := d.QueryRow(`
-		SELECT path, size, mtime, md5, computed_at FROM file_hash WHERE path = ?`, normPath(path)).
-		Scan(&h.Path, &h.Size, &h.MTime, &h.MD5, &h.ComputedAt)
+		SELECT path, size, mtime, md5, sample_hash, sample_ver, computed_at
+		FROM file_hash WHERE path = ?`, normPath(path)).
+		Scan(&h.Path, &h.Size, &h.MTime, &h.MD5, &h.SampleHash, &h.SampleVer, &h.ComputedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -111,7 +170,7 @@ func (d *DB) ListFileHashesByPaths(paths []string) (map[string]model.FileHash, e
 		}
 
 		rows, err := d.Query(`
-			SELECT path, size, mtime, md5, computed_at FROM file_hash
+			SELECT path, size, mtime, md5, sample_hash, sample_ver, computed_at FROM file_hash
 			WHERE path IN (`+placeholders(len(chunk))+`)`, args...)
 		if err != nil {
 			return nil, fmt.Errorf("list file_hash by paths: %w", err)
@@ -119,7 +178,8 @@ func (d *DB) ListFileHashesByPaths(paths []string) (map[string]model.FileHash, e
 
 		for rows.Next() {
 			var h model.FileHash
-			if err := rows.Scan(&h.Path, &h.Size, &h.MTime, &h.MD5, &h.ComputedAt); err != nil {
+			if err := rows.Scan(&h.Path, &h.Size, &h.MTime, &h.MD5,
+				&h.SampleHash, &h.SampleVer, &h.ComputedAt); err != nil {
 				rows.Close()
 				return nil, err
 			}

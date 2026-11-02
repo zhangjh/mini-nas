@@ -2,6 +2,7 @@ package service
 
 import (
 	"crypto/md5"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -38,10 +39,11 @@ func MD5File(path string) (string, error) {
 	return md5Reader(f, -1)
 }
 
-// PartialMD5 只计算文件前 n 字节的 MD5，用于大文件去重预筛。
+// PartialMD5 只计算文件前 n 字节的 MD5。
 //
-// 大文件全量哈希代价高，先用「大小 + 前 N 字节」缩小候选，再对候选做
-// 全量哈希，可以把 IO 量降到接近真实重复数据的规模。
+// 去重扫描已不再使用它：只看文件头会把「头部相同、中段不同」的文件误判成
+// 重复（同一段视频的剪辑版、同模板导出的文档都符合这个特征），改用
+// SampledMD5 做等距采样。保留此函数供需要严格「前 N 字节」语义的场合使用。
 func PartialMD5(path string, n int64) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -90,6 +92,72 @@ func md5Reader(r io.Reader, limit int64) (string, error) {
 func MD5Bytes(b []byte) string {
 	sum := md5.Sum(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// SampleVersion 是抽样指纹的算法版本。
+//
+// 调整采样点数、单点字节数或采样位置的算法，都必须递增这个值：旧指纹和新
+// 指纹属于不同的哈希空间，混在一起比较会造出假重复。落库时随指纹一起存，
+// 版本不符的记录直接作废重算。
+const SampleVersion = 1
+
+// SampledMD5 用等距多点采样计算文件指纹。
+//
+// 相比「只读前 N 字节」，采样覆盖整个文件：一段 1GB 视频在头部完全相同、
+// 只有中段不同的情况下，只看头部的方案会把它们判成重复，等距采样则不会。
+// 读取量与「前 N 字节」同量级（points × chunk），区分度却高一个数量级。
+//
+// 采样点包含其在文件中的偏移，指纹因此隐含「这些字节来自哪里」，人为构造
+// 相同指纹的难度不低于直接碰撞 MD5。
+//
+// 注意：这是**候选判据**，不是最终判据。零填充的稀疏文件、同模板生成的
+// 容器文件，采样点可能全都相同而实际内容不同。落盘前必须用 MD5File 做
+// 全量确认（见 DedupService.Resolve）。
+func SampledMD5(path string, size int64, points int, chunk int64) (string, error) {
+	if points < 2 {
+		points = 2
+	}
+	if chunk <= 0 {
+		chunk = 4096
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	// 文件装得下全部采样窗口时，采样就是全量，没必要再 seek 一遍。
+	if size <= int64(points)*chunk {
+		return md5Reader(f, -1)
+	}
+
+	h := md5.New()
+	buf := make([]byte, chunk)
+	var offBuf [8]byte
+
+	// 末点强制对齐到文件尾：等距取整会让最后一个采样点落在 size-2*chunk
+	// 附近，尾部那一块反而永远采不到，而文件尾部恰恰是最容易看出差异的地方。
+	step := (size - chunk) / int64(points-1)
+
+	for i := 0; i < points; i++ {
+		off := int64(i) * step
+		if i == points-1 {
+			off = size - chunk
+		}
+		if _, err := f.Seek(off, io.SeekStart); err != nil {
+			return "", err
+		}
+		n, err := io.ReadFull(f, buf)
+		if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+			return "", err
+		}
+
+		binary.BigEndian.PutUint64(offBuf[:], uint64(off))
+		h.Write(offBuf[:])
+		h.Write(buf[:n])
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // Record 写入某个虚拟路径的内容指纹。

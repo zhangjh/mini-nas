@@ -23,11 +23,15 @@ const hashFlushBatch = 500
 
 // DedupOptions 控制重复扫描的行为。
 type DedupOptions struct {
-	// LargeFileThreshold 已废弃：预筛改用 PartialHashBytes 作判据。
-	// 字段保留只为不破坏既有的 DedupOptions 字面量写法。
+	// LargeFileThreshold 已废弃，保留字段只为不破坏既有的字面量写法。
 	LargeFileThreshold int64
-	// PartialHashBytes 部分哈希读取的字节数。
+	// PartialHashBytes 已废弃：预筛改用等距抽样（SamplePoints/SampleBytes）。
 	PartialHashBytes int64
+	// SamplePoints 抽样点数量。16 点 × 4KB = 64KB/文件，与「只读前 64KB」
+	// 同量级，但覆盖整个文件——头部相同、中段不同的文件不会被误判成重复。
+	SamplePoints int
+	// SampleBytes 单个采样点读取的字节数。
+	SampleBytes int64
 	// MaxScanFiles 单次扫描的文件数量上限，超出则中止，避免拖垮设备。
 	MaxScanFiles int
 	// HashWorkers 并发哈希协程数。NAS 多为机械盘，2~4 比较合适。
@@ -41,6 +45,8 @@ func DefaultDedupOptions() DedupOptions {
 	return DedupOptions{
 		LargeFileThreshold: 50 * 1024 * 1024,
 		PartialHashBytes:   64 * 1024,
+		SamplePoints:       16,
+		SampleBytes:        4 * 1024,
 		MaxScanFiles:       500000,
 		HashWorkers:        4,
 	}
@@ -98,6 +104,12 @@ type DedupService struct {
 func NewDedupService(db *store.DB, mountSvc *MountService, hashSvc *HashService, opts DedupOptions, trashDir string) *DedupService {
 	if opts.HashWorkers <= 0 {
 		opts.HashWorkers = 4
+	}
+	if opts.SamplePoints <= 0 {
+		opts.SamplePoints = 16
+	}
+	if opts.SampleBytes <= 0 {
+		opts.SampleBytes = 4 * 1024
 	}
 	os.MkdirAll(trashDir, 0o755)
 	return &DedupService{
@@ -271,16 +283,20 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 		cached = nil
 	}
 
-	// byFull 累积「全量 MD5 -> 成员」，是最终成组的唯一来源。
+	// byFingerprint 累积「抽样指纹 -> 成员」，是最终成组的唯一来源。
 	//
 	// 缓存命中的文件与本次算出来的文件必须汇到同一个容器：A 命中缓存、
 	// B 是新文件、两者内容相同，只有合并后才会成组。分两个 map 各算各的
 	// 会让这层关系凭空消失。
-	byFull := make(map[string][]scanEntry)
+	byFingerprint := make(map[string][]scanEntry)
 	need := make([]scanEntry, 0, len(flat))
 	for _, e := range flat {
-		if h, ok := cached[e.virtual]; ok && h.Size == e.size && h.MTime == e.mtime {
-			byFull[h.MD5] = append(byFull[h.MD5], e)
+		h, ok := cached[e.virtual]
+		// 版本号必须一致：调整过采样参数后，旧指纹和新指纹属于不同的哈希
+		// 空间，拿来比对会造出假重复。
+		if ok && h.Size == e.size && h.MTime == e.mtime &&
+			h.SampleVer == SampleVersion && h.SampleHash != "" {
+			byFingerprint[h.SampleHash] = append(byFingerprint[h.SampleHash], e)
 			continue
 		}
 		need = append(need, e)
@@ -291,8 +307,7 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 
 	var (
 		done     atomic.Int64
-		totalNow atomic.Int64 // 阶段二会换一套分母，用原子量避免与上报协程竞态
-		phase    atomic.Int32 // 1=部分哈希，2=全量校验
+		totalNow atomic.Int64
 	)
 	totalNow.Store(int64(len(need)))
 
@@ -323,57 +338,59 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 				case <-stopReport:
 					return
 				case <-t.C:
-					msg := fmt.Sprintf("计算内容指纹 %d/%d", done.Load(), totalNow.Load())
-					if phase.Load() == 2 {
-						msg = fmt.Sprintf("校验重复内容（全量哈希）%d/%d", done.Load(), totalNow.Load())
-					}
-					_ = s.db.UpdateJobProgress(jobID, done.Load(), totalNow.Load(), msg)
+					_ = s.db.UpdateJobProgress(jobID, done.Load(), totalNow.Load(),
+						fmt.Sprintf("计算内容指纹 %d/%d", done.Load(), totalNow.Load()))
 				}
 			}
 		}()
 	}
 
-	// ---- 阶段一：全部未命中候选一次性做部分哈希 ----
+	// ---- 抽样指纹：对未命中的候选算等距采样指纹 ----
 	//
-	// 不按大小分组逐组开协程：照片库里同尺寸文件极多，分组后每组常常只有两三个
-	// 文件，四个协程里三个空转，等待与拆建全是纯开销。把全部候选摊平成一个池子，
-	// 并发度才真正跑满——实测冷读 4 并发 7ms/文件，单发 53ms/文件。
+	// 读取量与「只读前 64KB」同量级（16 × 4KB），但覆盖整个文件：一段 1GB
+	// 视频若只有中段不同，只看头部的方案会把它判成重复，抽样不会。
+	//
+	// 这是**候选判据**，不是最终判据。零填充的稀疏文件、同模板生成的容器
+	// 文件，采样点可能全都相同而内容不同，所以清理前还要过一遍全量 MD5
+	// （见 Resolve）。
 	if len(need) > 0 {
-		phase1 := s.groupByHash(ctx, need, true, &done)
+		sampled := s.groupByHash(ctx, need, func(e scanEntry) (string, error) {
+			return SampledMD5(e.abs, e.size, s.opts.SamplePoints, s.opts.SampleBytes)
+		}, &done)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		// ---- 阶段二：只对「前 N 字节也相同」的子集做全量哈希 ----
-		//
-		// 小于预筛窗口的文件，部分哈希就是全量哈希，不必再读一遍。
-		var verify []scanEntry
-		for hash, members := range phase1 {
-			if len(members) < 2 {
-				continue
+		// 落库供下次扫描复用。只写 sample_hash，绝不碰 md5 列——那一列是
+		// 上传去重要用的全量指纹。
+		now := time.Now().UnixMilli()
+		pending := make([]model.FileHash, 0, hashFlushBatch)
+		flush := func() {
+			if len(pending) == 0 {
+				return
 			}
-			if members[0].size <= s.opts.PartialHashBytes {
-				byFull[hash] = append(byFull[hash], members...)
-				continue
+			if err := s.db.UpsertSampleHashes(pending); err != nil {
+				log.Printf("persist sample_hash: %v", err)
 			}
-			verify = append(verify, members...)
+			pending = pending[:0]
 		}
-
-		if len(verify) > 0 {
-			// 换一套分母：阶段二的文件数远小于阶段一，沿用原分母会让进度条
-			// 一直停在 100% 不动，用户无法判断是在跑还是卡死。
-			phase.Store(int32(2))
-			done.Store(0)
-			totalNow.Store(int64(len(verify)))
-			_ = s.db.UpdateJobProgress(jobID, 0, int64(len(verify)), "校验重复内容（全量哈希）")
-
-			// 不能在这里按 len(members) < 2 过滤：某个全量哈希可能只有一个
-			// 成员来自本轮，另一个成员已经在缓存里，过滤会把这一对拆散。
-			// 成组判定统一留到最后。
-			for hash, members := range s.groupByHash(ctx, verify, false, &done) {
-				byFull[hash] = append(byFull[hash], members...)
+		for hash, members := range sampled {
+			for _, m := range members {
+				pending = append(pending, model.FileHash{
+					Path:       m.virtual,
+					Size:       m.size,
+					MTime:      m.mtime,
+					SampleHash: hash,
+					SampleVer:  SampleVersion,
+					ComputedAt: now,
+				})
 			}
+			if len(pending) >= hashFlushBatch {
+				flush()
+			}
+			byFingerprint[hash] = append(byFingerprint[hash], members...)
 		}
+		flush()
 	}
 
 	if ctx.Err() != nil {
@@ -387,8 +404,8 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 			fmt.Sprintf("指纹全部复用（%d 个），整理结果", reused))
 	}
 
-	results := make([]model.DupGroup, 0, len(byFull))
-	for hash, members := range byFull {
+	results := make([]model.DupGroup, 0, len(byFingerprint))
+	for hash, members := range byFingerprint {
 		if len(members) < 2 {
 			continue
 		}
@@ -405,11 +422,15 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 		return err
 	}
 
-	// 扫描顺带刷新了指纹表（见 groupByHash），上传去重可直接复用。
+	// 扫描顺带刷新了指纹表（见 runScan 的抽样段落），下次扫描可直接复用。
+	//
+	// 措辞里点明「清理前逐份全量校验」：扫描用的是抽样指纹，只是候选判据，
+	// 不能让用户以为看到结果就已经逐字节确认过了。
 	_ = s.db.UpdateJobProgress(jobID, totalNow.Load(), totalNow.Load(),
 		fmt.Sprintf("完成，发现 %d 组重复", len(results)))
 	return s.db.SetJobState(jobID, model.JobDone,
-		fmt.Sprintf("扫描完成：%d 组重复，可释放 %s", len(results), humanBytes(sumReclaimable(results))))
+		fmt.Sprintf("扫描完成：%d 组重复，可释放 %s（清理前会逐份全量校验）",
+			len(results), humanBytes(sumReclaimable(results))))
 }
 
 // collect 遍历目标目录，返回大小大于 0 的候选文件。
@@ -538,10 +559,12 @@ func (s *DedupService) excluded(abs string) bool {
 
 // groupByHash 并发计算指纹并按指纹分组。
 //
-// partial 为 true 时只读取前 PartialHashBytes 字节。全量哈希的结果会顺带
-// 写入 file_hash 表——扫描本身已经付出了完整的 IO 代价，不落库就等于让
-// 上传去重再算一遍。
-func (s *DedupService) groupByHash(ctx context.Context, entries []scanEntry, partial bool, done *atomic.Int64) map[string][]scanEntry {
+// hashOf 决定用哪种指纹（抽样、部分、全量）。传函数而不是布尔开关，是因为
+// 三种指纹的语义差异很大，`groupByHash(..., false, ...)` 这种调用点读起来
+// 完全看不出在用哪个算法。
+//
+// 落库不在这里做：抽样指纹和全量 MD5 要写不同的列，由调用方按语义决定。
+func (s *DedupService) groupByHash(ctx context.Context, entries []scanEntry, hashOf func(scanEntry) (string, error), done *atomic.Int64) map[string][]scanEntry {
 	type result struct {
 		hash  string
 		entry scanEntry
@@ -556,15 +579,7 @@ func (s *DedupService) groupByHash(ctx context.Context, entries []scanEntry, par
 		go func() {
 			defer wg.Done()
 			for e := range jobs {
-				var (
-					sum string
-					err error
-				)
-				if partial {
-					sum, err = PartialMD5(e.abs, s.opts.PartialHashBytes)
-				} else {
-					sum, err = MD5File(e.abs)
-				}
+				sum, err := hashOf(e)
 				if err != nil {
 					log.Printf("hash %s: %v", e.abs, err)
 					continue
@@ -591,39 +606,12 @@ func (s *DedupService) groupByHash(ctx context.Context, entries []scanEntry, par
 	}()
 
 	out := make(map[string][]scanEntry)
-	pending := make([]model.FileHash, 0, hashFlushBatch)
-
-	flush := func() {
-		if len(pending) == 0 {
-			return
-		}
-		if err := s.db.UpsertFileHashes(pending); err != nil {
-			log.Printf("persist file_hash: %v", err)
-		}
-		pending = pending[:0]
-	}
-
 	for r := range results {
 		out[r.hash] = append(out[r.hash], r.entry)
-
-		if !partial {
-			pending = append(pending, model.FileHash{
-				Path:       r.entry.virtual,
-				Size:       r.entry.size,
-				MTime:      r.entry.mtime,
-				MD5:        r.hash,
-				ComputedAt: time.Now().UnixMilli(),
-			})
-			if len(pending) >= hashFlushBatch {
-				flush()
-			}
-		}
-
 		if done != nil {
 			done.Add(1)
 		}
 	}
-	flush()
 	return out
 }
 
@@ -632,7 +620,16 @@ func (s *DedupService) groupByHash(ctx context.Context, entries []scanEntry, par
 // 安全约束：
 //   - 必须显式 confirm；
 //   - keep 必须存在且不在 remove 中；
+//   - **每个待清理文件都要与 keep 做全量 MD5 比对**，不一致直接跳过；
 //   - 硬链接先在临时路径建链，成功后再原子替换，避免「先删后链失败」丢数据。
+//
+// 全量校验这一步不能省。扫描阶段用的是等距抽样指纹，只是「值得进一步确认」
+// 的候选判据：零填充的稀疏文件、同模板生成的容器文件，采样点可能全都相同
+// 而实际内容不同。抽样判错的代价是删掉一个并不重复的文件——hardlink 模式
+// 下连回收站都救不回来，属于不可逆的数据损坏。
+//
+// 校验量等于用户这一次真正要清理的文件数，不是全库重复集，所以多花的几秒
+// 与「扫描要快」的诉求并不冲突。
 func (s *DedupService) Resolve(req ResolveRequest) (*ResolveResult, error) {
 	if !req.Confirm {
 		return nil, fmt.Errorf("需要确认后才能执行清理")
@@ -655,6 +652,22 @@ func (s *DedupService) Resolve(req ResolveRequest) (*ResolveResult, error) {
 		return nil, fmt.Errorf("保留文件不存在: %s", req.Keep)
 	}
 
+	// 一次性把 keep 与全部 remove 的全量 MD5 算出来。keep 算失败就整体中止：
+	// 没有基准，任何比对都没有意义，宁可什么都不做。
+	targets := make([]string, 0, len(req.Remove)+1)
+	targets = append(targets, req.Keep)
+	for _, p := range req.Remove {
+		if p != req.Keep {
+			targets = append(targets, p)
+		}
+	}
+	sums := s.fullMD5Batch(targets)
+
+	keepSum, ok := sums[req.Keep]
+	if !ok {
+		return nil, fmt.Errorf("保留文件全量校验失败，已中止（未做任何改动）: %s", req.Keep)
+	}
+
 	result := &ResolveResult{Mode: req.Mode}
 	ts := time.Now().Format("20060102-150405")
 
@@ -673,8 +686,21 @@ func (s *DedupService) Resolve(req ResolveRequest) (*ResolveResult, error) {
 			result.Failed = append(result.Failed, ResolveFailure{Path: p, Reason: "文件不存在"})
 			continue
 		}
-		size := info.Size()
 
+		sum, ok := sums[p]
+		if !ok {
+			result.Failed = append(result.Failed, ResolveFailure{Path: p, Reason: "全量校验失败，已跳过"})
+			continue
+		}
+		if sum != keepSum {
+			result.Failed = append(result.Failed, ResolveFailure{
+				Path:   p,
+				Reason: "全量校验不一致：与保留文件内容并不相同，已跳过",
+			})
+			continue
+		}
+
+		size := info.Size()
 		var opErr error
 		switch req.Mode {
 		case ResolveHardlink:
@@ -701,6 +727,74 @@ func (s *DedupService) Resolve(req ResolveRequest) (*ResolveResult, error) {
 		}
 	}
 	return result, nil
+}
+
+// fullMD5Batch 并发计算一批虚拟路径的全量 MD5。
+//
+// 库里已有未过期全量指纹的直接复用——清理前校验与上传去重共用 md5 列，
+// 同一份文件被校验过多次时不值得重复读盘。
+//
+// 失败或路径无效的文件不出现在返回值里，调用方据此跳过，不要用空串表示
+// 失败（空串本身可能是合法指纹，区分不开）。
+func (s *DedupService) fullMD5Batch(paths []string) map[string]string {
+	out := make(map[string]string, len(paths))
+	var mu sync.Mutex
+
+	workers := s.opts.HashWorkers
+	if workers <= 0 {
+		workers = 4
+	}
+
+	jobs := make(chan string)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for p := range jobs {
+				abs := s.hashSvc.AbsPathOf(p)
+				if abs == "" {
+					continue
+				}
+				info, err := os.Stat(abs)
+				if err != nil || info.IsDir() {
+					continue
+				}
+				mtime := info.ModTime().UnixMilli()
+
+				if h, err := s.db.GetFileHash(p); err == nil && h.MD5 != "" &&
+					h.Size == info.Size() && h.MTime == mtime {
+					mu.Lock()
+					out[p] = h.MD5
+					mu.Unlock()
+					continue
+				}
+
+				sum, err := MD5File(abs)
+				if err != nil {
+					log.Printf("verify md5 %s: %v", p, err)
+					continue
+				}
+				_ = s.db.UpsertFileHash(model.FileHash{
+					Path:       p,
+					Size:       info.Size(),
+					MTime:      mtime,
+					MD5:        sum,
+					ComputedAt: time.Now().UnixMilli(),
+				})
+				mu.Lock()
+				out[p] = sum
+				mu.Unlock()
+			}
+		}()
+	}
+
+	for _, p := range paths {
+		jobs <- p
+	}
+	close(jobs)
+	wg.Wait()
+	return out
 }
 
 // hardlinkOver 让 dst 变成 src 的硬链接。

@@ -33,8 +33,19 @@ type DedupConfig struct {
 	// 两段式哈希。原先按 50MB 判断，导致 3MB 的照片全部走全量哈希，
 	// 1.4 万张要读 40GB。
 	LargeFileThreshold int64 `json:"large_file_threshold"`
-	// PartialHashBytes 部分哈希读取字节数。
+	// PartialHashBytes 已废弃，保留只为兼容旧配置文件。
+	//
+	// 预筛现在改用等距抽样（DedupOptions.SamplePoints / SampleBytes）：
+	// 读取量仍是 64KB 量级，但采样点散布在整个文件里，不会漏掉「头部相同、
+	// 中段不同」的剪辑版视频与同模板文档。
 	PartialHashBytes int64 `json:"partial_hash_bytes"`
+	// SamplePoints 去重扫描的抽样点数。0 取默认 16。
+	SamplePoints int `json:"sample_points"`
+	// SampleBytes 单个采样点读取的字节数。0 取默认 4096。
+	//
+	// 改动这两项会让已有抽样指纹失效，必须同时递增 service.SampleVersion，
+	// 否则新旧指纹会被当成同一空间比较，产生假重复。
+	SampleBytes int64 `json:"sample_bytes"`
 	// MaxScanFiles 单次扫描文件数上限。
 	MaxScanFiles int `json:"max_scan_files"`
 	// HashWorkers 扫描阶段并发哈希协程数。
@@ -245,6 +256,12 @@ func (d *DedupConfig) applyDefaults() {
 	}
 	if d.PartialHashBytes <= 0 {
 		d.PartialHashBytes = 64 * 1024
+	}
+	if d.SamplePoints <= 0 {
+		d.SamplePoints = 16
+	}
+	if d.SampleBytes <= 0 {
+		d.SampleBytes = 4 * 1024
 	}
 	if d.MaxScanFiles <= 0 {
 		d.MaxScanFiles = 500000
