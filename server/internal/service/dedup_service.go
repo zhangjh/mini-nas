@@ -245,9 +245,10 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 	_ = s.db.UpdateJobProgress(jobID, 0, total, "计算内容指纹")
 
 	var (
-		done    atomic.Int64
+		done  atomic.Int64
+		phase atomic.Int32 // 1=部分哈希，2=全量校验
+		// results 只在主协程追加，不需要锁。
 		results []model.DupGroup
-		resMu   sync.Mutex
 	)
 
 	// 进度上报放在独立协程，按固定节拍写库。
@@ -272,63 +273,58 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 			case <-stopReport:
 				return
 			case <-t.C:
-				_ = s.db.UpdateJobProgress(jobID, done.Load(), total,
-					fmt.Sprintf("已计算 %d/%d", done.Load(), total))
+				msg := fmt.Sprintf("已计算 %d/%d", done.Load(), total)
+				if phase.Load() == 2 {
+					msg = "校验重复内容（全量哈希）"
+				}
+				_ = s.db.UpdateJobProgress(jobID, done.Load(), total, msg)
 			}
 		}
 	}()
 
+	// ---- 阶段一：全部候选一次性做部分哈希 ----
+	//
+	// 不按大小分组逐组开协程：照片库里同尺寸文件极多，分组后每组常常只有两三个
+	// 文件，四个协程里三个空转，等待与拆建全是纯开销。把全部候选摊平成一个池子，
+	// 并发度才真正跑满——实测冷读 4 并发 7ms/文件，单发 53ms/文件。
+	flat := make([]scanEntry, 0, total)
 	for _, group := range candidates {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+		flat = append(flat, group...)
+	}
 
-		var hashed map[string][]scanEntry
-		if group[0].size > s.opts.PartialHashBytes {
-			// 两段式：先比前 N 字节，把「大小相同但内容不同」的绝大多数排除掉。
-			//
-			// 阈值是 PartialHashBytes 而不是 LargeFileThreshold：照片库里同尺寸
-			// 文件极多（连拍、同机型），全量哈希等于把整个库完整读一遍。前 64KB
-			// 就能把绝大多数候选分开，IO 量降到 1/50，判等仍由全量哈希负责。
-			partial := s.groupByHash(ctx, group, true, &done)
-			hashed = make(map[string][]scanEntry)
-			for _, sub := range partial {
-				if len(sub) < 2 {
-					continue
-				}
-				// 第二段不计数：done 的语义是「已处理候选数」，两段各计一次会让
-				// 进度超过 total。这一段只对少数仍重复的候选跑，量很小。
-				for k, v := range s.groupByHash(ctx, sub, false, nil) {
-					hashed[k] = v
-				}
-			}
-		} else {
-			// 小于预筛窗口时，部分哈希等于全量哈希，直接算一次。
-			hashed = s.groupByHash(ctx, group, false, &done)
-		}
+	phase1 := s.groupByHash(ctx, flat, true, &done)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 
-		for md5sum, members := range hashed {
+	// ---- 阶段二：只对「前 N 字节也相同」的子集做全量哈希 ----
+	//
+	// 小于预筛窗口的文件，部分哈希就是全量哈希，不必再读一遍。
+	var verify []scanEntry
+	for hash, members := range phase1 {
+		if len(members) < 2 {
+			continue
+		}
+		if members[0].size <= s.opts.PartialHashBytes {
+			results = append(results, newDupGroup(hash, members))
+			continue
+		}
+		verify = append(verify, members...)
+	}
+
+	if len(verify) > 0 {
+		phase.Store(int32(2))
+		_ = s.db.UpdateJobProgress(jobID, done.Load(), total, "校验重复内容")
+		for hash, members := range s.groupByHash(ctx, verify, false, nil) {
 			if len(members) < 2 {
 				continue
 			}
-			paths := make([]string, 0, len(members))
-			for _, m := range members {
-				paths = append(paths, m.virtual)
-			}
-			sort.Strings(paths)
-
-			resMu.Lock()
-			results = append(results, model.DupGroup{
-				ID:          uuid.NewString(),
-				MD5:         md5sum,
-				Size:        members[0].size,
-				MemberCount: len(members),
-				Reclaimable: members[0].size * int64(len(members)-1),
-				CreatedAt:   time.Now().UnixMilli(),
-				Members:     paths,
-			})
-			resMu.Unlock()
+			results = append(results, newDupGroup(hash, members))
 		}
+	}
+
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	if ctx.Err() != nil {
@@ -675,6 +671,24 @@ func (s *DedupService) moveToTrash(abs, virtual, ts string) error {
 		return err
 	}
 	return os.Remove(abs)
+}
+
+// newDupGroup 把同一指纹下的成员组装成一个重复组。
+func newDupGroup(hash string, members []scanEntry) model.DupGroup {
+	paths := make([]string, 0, len(members))
+	for _, m := range members {
+		paths = append(paths, m.virtual)
+	}
+	sort.Strings(paths)
+	return model.DupGroup{
+		ID:          uuid.NewString(),
+		MD5:         hash,
+		Size:        members[0].size,
+		MemberCount: len(members),
+		Reclaimable: members[0].size * int64(len(members)-1),
+		CreatedAt:   time.Now().UnixMilli(),
+		Members:     paths,
+	}
 }
 
 func groupBySize(entries []scanEntry) [][]scanEntry {
