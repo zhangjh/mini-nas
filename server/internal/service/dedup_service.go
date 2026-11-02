@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -163,6 +164,12 @@ func (s *DedupService) StartScan(roots []string) (*model.Job, error) {
 			cancel()
 		}()
 		if err := s.runScan(ctx, job.ID, dirs); err != nil {
+			// 主动取消不是故障：标记成 FAILED 会让界面弹「扫描失败」，
+			// 而用户只是点了取消。
+			if errors.Is(err, context.Canceled) {
+				_ = s.db.SetJobState(job.ID, model.JobCanceled, "已取消")
+				return
+			}
 			log.Printf("dedup scan %s failed: %v", job.ID, err)
 			_ = s.db.FailJob(job.ID, err.Error())
 		}
