@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,14 @@ type IndexOptions struct {
 	WritebackThumbnail bool
 	// DataDir 用于遍历时整棵跳过服务端自身数据。
 	DataDir string
+	// AutoIndex 为 true 时，文件落盘后自动排一次增量索引。
+	//
+	// 同步客户端（Android）走上传接口写文件，如果只靠用户手动点「增量索引」，
+	// 新照片要等到下次手动触发才可检索。自动触发把这条链路闭合。
+	AutoIndex bool
+	// AutoIndexDelay 是自动索引的静默窗口（秒）：窗口内连续写入只触发一次，
+	// 避免同步大批文件时反复遍历目录。
+	AutoIndexDelay int
 }
 
 // IndexStatus 是索引覆盖率与运行状态。
@@ -52,6 +61,16 @@ type IndexStatus struct {
 	Failed    int64      `json:"failed"`
 	Vectors   int        `json:"vectors"`
 	Running   *model.Job `json:"running"`
+	// Mounts 是按挂载点拆分的覆盖情况。用户按目录建索引，需要看到「哪个目录
+	// 还没建」，只看全局数字无法判断。
+	Mounts []MountCoverage `json:"mounts"`
+}
+
+// MountCoverage 是单个挂载点的索引覆盖。
+type MountCoverage struct {
+	Name    string `json:"name"`
+	Total   int64  `json:"total"`
+	Indexed int64  `json:"indexed"`
 }
 
 // IndexService 是索引流水线的编排者。
@@ -74,6 +93,11 @@ type IndexService struct {
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
+
+	// 自动索引：写入路径只登记「哪个挂载点脏了」，静默窗口到期后合并成一次扫描。
+	autoMu      sync.Mutex
+	autoPending map[string]struct{}
+	autoTimer   *time.Timer
 }
 
 func NewIndexService(
@@ -107,30 +131,38 @@ func NewIndexService(
 	}
 
 	return &IndexService{
-		db:       db,
-		engine:   engine,
-		mounts:   mounts,
-		files:    files,
-		thumbs:   thumbs,
-		idx:      idx,
-		opts:     opts,
-		exts:     exts,
-		skipDirs: skipDirs,
-		running:  map[string]context.CancelFunc{},
+		db:          db,
+		engine:      engine,
+		mounts:      mounts,
+		files:       files,
+		thumbs:      thumbs,
+		idx:         idx,
+		opts:        opts,
+		exts:        exts,
+		skipDirs:    skipDirs,
+		running:     map[string]context.CancelFunc{},
+		autoPending: map[string]struct{}{},
 	}
 }
 
-// StartScan 启动一次索引。已有任务在跑时直接返回该任务。
-func (s *IndexService) StartScan(full bool) (*model.Job, error) {
+// StartScan 启动一次索引。scope 为挂载点名列表，空表示全部挂载点。
+//
+// 已有任务在跑时不并发新任务（并发遍历会互相拖慢，且共用一个内存索引），
+// 但本次 scope 不会被丢弃：登记进待办，当前任务结束后自动补一轮。
+func (s *IndexService) StartScan(full bool, scope []string) (*model.Job, error) {
 	if s.engine == nil {
 		return nil, ai.ErrUnavailable
 	}
+	scope = s.normalizeScope(scope)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	for jobID := range s.running {
 		if job, err := s.db.GetJob(jobID); err == nil {
+			if len(scope) > 0 {
+				s.scheduleAuto(scope)
+			}
 			return job, nil
 		}
 	}
@@ -139,7 +171,7 @@ func (s *IndexService) StartScan(full bool) (*model.Job, error) {
 		ID:        uuid.NewString(),
 		Type:      JobTypeIndexScan,
 		State:     model.JobPending,
-		Message:   "准备遍历图片",
+		Message:   scopeMessage(scope),
 		StartedAt: time.Now().UnixMilli(),
 	}
 	if _, err := s.db.CreateJob(*job); err != nil {
@@ -156,13 +188,158 @@ func (s *IndexService) StartScan(full bool) (*model.Job, error) {
 			s.mu.Unlock()
 			cancel()
 		}()
-		if err := s.run(ctx, job.ID, full); err != nil {
+		if err := s.run(ctx, job.ID, full, scope); err != nil {
 			log.Printf("index scan %s failed: %v", job.ID, err)
 			_ = s.db.FailJob(job.ID, err.Error())
 		}
 	}()
 
 	return job, nil
+}
+
+// normalizeScope 只保留真实存在的挂载点。空结果等同「全部」，与 nil 同义。
+func (s *IndexService) normalizeScope(scope []string) []string {
+	if len(scope) == 0 {
+		return nil
+	}
+	known := make(map[string]struct{}, len(s.mounts.List()))
+	for _, m := range s.mounts.List() {
+		known[m.Name] = struct{}{}
+	}
+	out := make([]string, 0, len(scope))
+	seen := make(map[string]struct{}, len(scope))
+	for _, name := range scope {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, ok := known[name]; !ok {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func scopeMessage(scope []string) string {
+	if len(scope) == 0 {
+		return "准备遍历全部挂载点"
+	}
+	return "准备遍历 " + strings.Join(scope, "、")
+}
+
+// NotifyWrite 在文件落盘后调用，登记所属挂载点并重置静默窗口。
+//
+// 只登记挂载点名而不是具体路径：增量扫描本来就是整目录比对（靠
+// size+mtime 跳过未变更文件），逐文件排队反而增加状态与失败面。
+func (s *IndexService) NotifyWrite(virtualPath string) {
+	if s.engine == nil || !s.opts.AutoIndex || virtualPath == "" {
+		return
+	}
+	mount := strings.SplitN(strings.TrimPrefix(virtualPath, "/"), "/", 2)[0]
+	if mount == "" {
+		return
+	}
+	s.scheduleAuto([]string{mount})
+}
+
+// scheduleAuto 把 scope 并入待办并重置计时器。调用方不必持有 s.autoMu。
+func (s *IndexService) scheduleAuto(scope []string) {
+	if !s.opts.AutoIndex || len(scope) == 0 {
+		return
+	}
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+
+	if s.autoPending == nil {
+		s.autoPending = map[string]struct{}{}
+	}
+	for _, m := range scope {
+		s.autoPending[m] = struct{}{}
+	}
+	if s.autoTimer != nil {
+		s.autoTimer.Stop()
+	}
+	delay := time.Duration(s.opts.AutoIndexDelay) * time.Second
+	if delay <= 0 {
+		delay = 30 * time.Second
+	}
+	s.autoTimer = time.AfterFunc(delay, s.flushAuto)
+}
+
+// flushAuto 是静默窗口到期后的动作：合并待办成一次增量扫描。
+//
+// 已有任务在跑时不启动新任务，把待办原样排回去等它结束——否则一次全量重建
+// 期间每 30 秒都会「触发」一次，实际全部落空。
+func (s *IndexService) flushAuto() {
+	s.autoMu.Lock()
+	pending := s.autoPending
+	s.autoPending = map[string]struct{}{}
+	s.autoTimer = nil
+	s.autoMu.Unlock()
+
+	if len(pending) == 0 {
+		return
+	}
+	scope := make([]string, 0, len(pending))
+	for m := range pending {
+		scope = append(scope, m)
+	}
+	sort.Strings(scope)
+
+	// 只对「用户已经建过索引」的挂载点自动补索引。
+	//
+	// 建索引是用户的显式选择：如果从未扫过的目录也自动开跑，一次上传就会
+	// 触发整目录遍历，与「索引范围由用户决定」冲突。判据是库里已有该挂载点
+	// 的资产记录——那说明用户至少扫过一次。
+	scope = s.autoEligible(scope)
+	if len(scope) == 0 {
+		return
+	}
+
+	if s.isRunning() {
+		s.scheduleAuto(scope)
+		return
+	}
+
+	job, err := s.StartScan(false, scope)
+	if err != nil {
+		log.Printf("auto index 启动失败: %v", err)
+		return
+	}
+	log.Printf("auto index 已触发（%s），job=%s", strings.Join(scope, "、"), job.ID)
+}
+
+// autoEligible 过滤出已建立过索引的挂载点。
+func (s *IndexService) autoEligible(scope []string) []string {
+	byMount, err := s.db.IndexCountsByMount(s.opts.ModelID)
+	if err != nil {
+		log.Printf("auto index 查询覆盖情况失败: %v", err)
+		return nil
+	}
+	out := make([]string, 0, len(scope))
+	for _, name := range scope {
+		if c, ok := byMount[name]; ok && c.Total > 0 {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func (s *IndexService) isRunning() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for jobID := range s.running {
+		if _, err := s.db.GetJob(jobID); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // Cancel 取消指定任务。
@@ -198,6 +375,16 @@ func (s *IndexService) Status() IndexStatus {
 		st.Indexed = counts.Indexed
 		st.Pending = counts.Pending
 		st.Failed = counts.Failed
+	}
+	if byMount, err := s.db.IndexCountsByMount(s.opts.ModelID); err == nil {
+		st.Mounts = make([]MountCoverage, 0, len(byMount))
+		for _, m := range s.mounts.List() {
+			c := MountCoverage{Name: m.Name}
+			if v, ok := byMount[m.Name]; ok {
+				c.Total, c.Indexed = v.Total, v.Indexed
+			}
+			st.Mounts = append(st.Mounts, c)
+		}
 	}
 
 	s.mu.Lock()
@@ -285,12 +472,12 @@ type indexStats struct {
 	skipped atomic.Int64
 }
 
-func (s *IndexService) run(ctx context.Context, jobID string, full bool) error {
+func (s *IndexService) run(ctx context.Context, jobID string, full bool, scope []string) error {
 	if err := s.db.SetJobState(jobID, model.JobRunning, "遍历图片"); err != nil {
 		return err
 	}
 
-	candidates, walkedMounts := s.walk(func(n int) {
+	candidates, walkedMounts := s.walk(scope, func(n int) {
 		_ = s.db.UpdateJobProgress(jobID, 0, 0, fmt.Sprintf("已发现 %d 张图片", n))
 	})
 	total := int64(len(candidates))
@@ -542,14 +729,25 @@ func (s *IndexService) loadImage(c indexCandidate) (image.Image, string, error) 
 	return img, model.SourceOriginal, nil
 }
 
-// walk 遍历全部挂载，收集待索引图片。
+// walk 遍历指定挂载，收集待索引图片。scope 为空表示全部挂载点。
 //
 // 返回候选列表与被成功遍历的挂载点名：清理幽灵记录时只处理这些挂载点，
-// 避免把「NAS 临时掉线」误判成「文件已删除」。
-func (s *IndexService) walk(onFound func(int)) ([]indexCandidate, []string) {
+// 避免把「NAS 临时掉线」误判成「文件已删除」，也避免按目录建索引时
+// 把未纳入范围的目录索引误删。
+func (s *IndexService) walk(scope []string, onFound func(int)) ([]indexCandidate, []string) {
+	allowed := make(map[string]struct{}, len(scope))
+	for _, name := range scope {
+		allowed[name] = struct{}{}
+	}
+
 	var out []indexCandidate
 	var walked []string
 	for _, m := range s.mounts.List() {
+		if len(allowed) > 0 {
+			if _, ok := allowed[m.Name]; !ok {
+				continue
+			}
+		}
 		root := s.files.AbsPath(m.Name)
 		if root == "" {
 			continue

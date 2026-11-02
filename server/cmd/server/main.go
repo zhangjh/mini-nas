@@ -145,7 +145,11 @@ func main() {
 				PreferThumbnail:    cfg.AI.PreferThumbnail,
 				WritebackThumbnail: cfg.AI.WritebackThumbnail,
 				DataDir:            cfg.DataDir,
+				AutoIndex:          cfg.AI.AutoIndex,
+				AutoIndexDelay:     cfg.AI.AutoIndexDelay,
 			})
+			// 同步客户端走上传接口落盘，自动索引让新文件无需手动触发即可检索。
+			fileSvc.SetWriteHook(indexSvc.NotifyWrite)
 			searchSvc = service.NewSearchService(engine, db, fileSvc, vecIdx, service.SearchOptions{
 				DefaultLimit:  cfg.AI.Search.DefaultLimit,
 				TextMinScore:  cfg.AI.Search.TextMinScore,

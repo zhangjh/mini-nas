@@ -84,6 +84,10 @@ type AIConfig struct {
 	TextCacheSize int            `json:"text_cache_size"`
 	Search        AISearchConfig `json:"search"`
 	Extensions    []string       `json:"extensions"`
+	// AutoIndex 为 true 时，文件落盘后自动排一次增量索引。
+	AutoIndex bool `json:"auto_index"`
+	// AutoIndexDelay 是自动索引的静默窗口（秒）。同步大批文件时窗口内只触发一次。
+	AutoIndexDelay int `json:"auto_index_delay"`
 }
 
 // AISearchConfig 是检索默认值与分数阈值。
@@ -142,6 +146,9 @@ func (a *AIConfig) applyDefaults() {
 	if len(a.Extensions) == 0 {
 		a.Extensions = DefaultAIExtensions()
 	}
+	if a.AutoIndexDelay <= 0 {
+		a.AutoIndexDelay = 30
+	}
 }
 
 func (c *Config) ThumbCacheDir() string {
@@ -190,6 +197,8 @@ func Load(path string) (*Config, error) {
 			WritebackThumbnail: true,
 			SelfTest:           true,
 			TextCacheSize:      256,
+			AutoIndex:          true,
+			AutoIndexDelay:     30,
 			Search: AISearchConfig{
 				DefaultLimit:  50,
 				TextMinScore:  0.38,

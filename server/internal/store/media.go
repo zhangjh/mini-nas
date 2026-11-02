@@ -347,6 +347,43 @@ func (d *DB) IndexCounts(modelID string) (IndexCounts, error) {
 	return c, err
 }
 
+// MountCount 是单个挂载点的索引覆盖。
+type MountCount struct {
+	Total   int64
+	Indexed int64
+}
+
+// IndexCountsByMount 按 bucket（挂载点名）分组统计覆盖情况。
+//
+// 用户按目录建索引，界面上必须能区分「哪个目录还没建过」，
+// 全局覆盖率无法回答这个问题。
+func (d *DB) IndexCountsByMount(modelID string) (map[string]MountCount, error) {
+	rows, err := d.Query(`
+		SELECT a.bucket,
+		       COUNT(*),
+		       COUNT(e.asset_id)
+		FROM media_asset a
+		LEFT JOIN media_embedding e ON e.asset_id = a.id AND e.model_id = ?
+		GROUP BY a.bucket`, modelID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]MountCount)
+	for rows.Next() {
+		var (
+			name string
+			c    MountCount
+		)
+		if err := rows.Scan(&name, &c.Total, &c.Indexed); err != nil {
+			return nil, err
+		}
+		out[name] = c
+	}
+	return out, rows.Err()
+}
+
 // DeleteAssets 按虚拟路径删除资产（向量随外键级联删除）。
 func (d *DB) DeleteAssets(paths []string) error {
 	if len(paths) == 0 {

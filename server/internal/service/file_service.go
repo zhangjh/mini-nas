@@ -57,6 +57,8 @@ type FileService struct {
 	hostRoot  string // 宿主机根目录在容器内的映射路径，为空则直接用原始路径
 	fileLocks sync.Map
 	skipIndex SkipIndex
+	// writeHook 在文件落盘后回调（语义索引的自动增量触发）。
+	writeHook func(virtualPath string)
 }
 
 func NewFileService(mountSvc *MountService, hostRoot string) *FileService {
@@ -66,6 +68,20 @@ func NewFileService(mountSvc *MountService, hostRoot string) *FileService {
 // SetSkipIndex 注入去重跳过记录的查询能力。未注入时 ListTree 只返回真实文件。
 func (s *FileService) SetSkipIndex(idx SkipIndex) {
 	s.skipIndex = idx
+}
+
+// SetWriteHook 注入落盘回调。未注入时写入不触发任何后续动作。
+//
+// 只在「内容可能变成新图片」的路径上调用（上传提交、复制、直写），
+// 不在重命名/移动上调用：那两种操作不改内容，索引靠 RenamePath 跟随。
+func (s *FileService) SetWriteHook(fn func(virtualPath string)) {
+	s.writeHook = fn
+}
+
+func (s *FileService) notifyWrite(virtualPath string) {
+	if s.writeHook != nil {
+		s.writeHook(virtualPath)
+	}
 }
 
 // hostPath 将宿主机路径映射为容器内实际路径
@@ -452,6 +468,7 @@ func (s *FileService) Copy(srcPaths []string, destDir string) error {
 		if err := copyPath(src, dst); err != nil {
 			return err
 		}
+		s.notifyWrite(virtualJoin(destDir, filepath.Base(rel)))
 	}
 	return nil
 }
@@ -488,6 +505,7 @@ func (s *FileService) WriteFile(virtualPath string, reader io.Reader) (int64, er
 		os.Remove(tmpPath)
 		return 0, err
 	}
+	s.notifyWrite(virtualPath)
 	return written, nil
 }
 
@@ -561,6 +579,7 @@ func (p *PendingWrite) Commit() error {
 		return err
 	}
 	p.tmpPath = ""
+	p.svc.notifyWrite(p.virtualPath)
 	return nil
 }
 

@@ -22,14 +22,18 @@ func NewDedupHandler(dedupSvc *service.DedupService, hashSvc *service.HashServic
 	return &DedupHandler{dedupSvc: dedupSvc, hashSvc: hashSvc, enabled: enabled}
 }
 
-// Scan 启动全库扫描。body 可选：{"path": "照片"} 指定扫描范围。
+// Scan 启动存量扫描。
+//
+// body 可选：{"paths": ["照片", "备份"]} 指定扫描范围，省略则扫描全部挂载点。
+// 兼容旧字段 {"path": "照片"}。
 func (h *DedupHandler) Scan(w http.ResponseWriter, r *http.Request) {
 	if !h.ensureEnabled(w) {
 		return
 	}
 
 	var req struct {
-		Path string `json:"path"`
+		Path  string   `json:"path"`
+		Paths []string `json:"paths"`
 	}
 	if r.ContentLength > 0 {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -37,8 +41,12 @@ func (h *DedupHandler) Scan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	roots := req.Paths
+	if req.Path != "" {
+		roots = append(roots, req.Path)
+	}
 
-	job, err := h.dedupSvc.StartScan(req.Path)
+	job, err := h.dedupSvc.StartScan(roots)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, model.APIResponse{OK: false, Error: err.Error()})
 		return

@@ -246,9 +246,9 @@ export function indexHealth() {
   return request('GET', '/index/health')
 }
 
-export function startIndex(full = false) {
+export function startIndex(full = false, mounts = []) {
   return request('POST', '/index/scan', {
-    body: JSON.stringify({ full })
+    body: JSON.stringify({ full, mounts })
   })
 }
 
@@ -260,4 +260,35 @@ export function cancelIndex(jobId) {
 
 export function indexJob(jobId) {
   return request('GET', `/index/job?job_id=${encodeURIComponent(jobId)}`)
+}
+
+// ---- 重复文件 ----
+
+export function startDedupScan(paths = []) {
+  return request('POST', '/dedup/scan', {
+    body: JSON.stringify({ paths })
+  })
+}
+
+export function dedupStatus(jobId) {
+  return request('GET', `/dedup/status?job_id=${encodeURIComponent(jobId)}`)
+}
+
+export function cancelDedupScan(jobId) {
+  return request('POST', `/dedup/cancel?job_id=${encodeURIComponent(jobId)}`)
+}
+
+export function dedupGroups(page = 1, pageSize = 20, minReclaim = 0) {
+  const params = new URLSearchParams({ page, page_size: pageSize, min_reclaim: minReclaim })
+  return request('GET', `/dedup/groups?${params}`)
+}
+
+export function dedupStats() {
+  return request('GET', '/dedup/stats')
+}
+
+export function resolveDedup(keep, remove, mode) {
+  return request('POST', '/dedup/resolve', {
+    body: JSON.stringify({ keep, remove, mode, confirm: true })
+  })
 }

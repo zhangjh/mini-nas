@@ -1,0 +1,565 @@
+<script>
+  import { onMount, onDestroy, createEventDispatcher } from 'svelte'
+  import {
+    listMounts, startDedupScan, dedupStatus, cancelDedupScan,
+    dedupGroups, dedupStats, resolveDedup, thumbUrl
+  } from '../lib/api.js'
+
+  const dispatch = createEventDispatcher()
+
+  const IMAGE_EXT = /\.(jpe?g|png|gif|webp|bmp|heic|heif)$/i
+
+  let mounts = []
+  let selected = []
+  let job = null
+  let timer = null
+  let loading = false
+  let scanning = false
+  let error = ''
+  let stats = null
+  let groups = []
+  let total = 0
+  let page = 1
+  let pageSize = 20
+  let keepOf = {}
+  let mode = 'delete'
+  let busy = ''
+  let lastResult = ''
+
+  $: running = job && (job.state === 'RUNNING' || job.state === 'PENDING')
+  $: percent = running && job.total > 0 ? Math.min(100, (job.done / job.total) * 100) : 0
+  $: pageCount = Math.max(1, Math.ceil(total / pageSize))
+
+  onMount(async () => {
+    await loadMounts()
+    await Promise.all([loadStats(), loadGroups()])
+  })
+
+  onDestroy(() => stopPolling())
+
+  // 范围默认全选：用户第一眼要看到「能扫什么」，而不是一片空白。
+  // 全选在超大目录上会很慢，所以界面上明确提示可以先只勾媒体目录。
+  async function loadMounts() {
+    try {
+      mounts = (await listMounts()) || []
+      const saved = JSON.parse(localStorage.getItem('dedup_scope') || 'null')
+      const names = mounts.map(m => m.name)
+      selected = Array.isArray(saved) ? names.filter(n => saved.includes(n)) : names
+      if (selected.length === 0) selected = names
+    } catch (e) {
+      mounts = []
+    }
+  }
+
+  function toggleMount(name) {
+    selected = selected.includes(name) ? selected.filter(n => n !== name) : [...selected, name]
+    localStorage.setItem('dedup_scope', JSON.stringify(selected))
+  }
+
+  function toggleAll() {
+    selected = selected.length === mounts.length ? [] : mounts.map(m => m.name)
+    localStorage.setItem('dedup_scope', JSON.stringify(selected))
+  }
+
+  async function loadStats() {
+    try {
+      stats = await dedupStats()
+    } catch {
+      stats = null
+    }
+  }
+
+  async function loadGroups() {
+    loading = true
+    try {
+      const r = await dedupGroups(page, pageSize, 0)
+      groups = r.items || []
+      total = r.total || 0
+      keepOf = {}
+      for (const g of groups) keepOf[g.id] = defaultKeep(g.members || [])
+    } catch (e) {
+      error = e.message
+    }
+    loading = false
+  }
+
+  // 默认保留路径最短的一份：重复副本通常是同步工具/多次导入产生的深层拷贝，
+  // 浅路径更可能是原始位置。同长度时按字典序，保证结果稳定可预期。
+  function defaultKeep(members) {
+    if (!members.length) return ''
+    return [...members].sort((a, b) => a.length - b.length || a.localeCompare(b))[0]
+  }
+
+  async function startScan() {
+    error = ''
+    lastResult = ''
+    if (selected.length === 0) {
+      error = '请至少选择一个扫描范围'
+      return
+    }
+    scanning = true
+    try {
+      job = await startDedupScan(selected)
+      startPolling()
+    } catch (e) {
+      error = e.message
+    }
+    scanning = false
+  }
+
+  function startPolling() {
+    if (timer || !job) return
+    timer = setInterval(async () => {
+      try {
+        job = await dedupStatus(job.id)
+        if (job.state !== 'RUNNING' && job.state !== 'PENDING') {
+          stopPolling()
+          if (job.state === 'FAILED') error = job.message || '扫描失败'
+          job = null
+          page = 1
+          await Promise.all([loadStats(), loadGroups()])
+        }
+      } catch {
+        stopPolling()
+        job = null
+      }
+    }, 2000)
+  }
+
+  function stopPolling() {
+    if (timer) {
+      clearInterval(timer)
+      timer = null
+    }
+  }
+
+  async function cancelScan() {
+    if (!job) return
+    try {
+      await cancelDedupScan(job.id)
+    } catch (e) {
+      error = e.message
+    }
+  }
+
+  function removeList(g) {
+    const keep = keepOf[g.id]
+    return (g.members || []).filter(p => p !== keep)
+  }
+
+  async function resolveGroup(g) {
+    const keep = keepOf[g.id]
+    const remove = removeList(g)
+    if (!keep || remove.length === 0) return
+
+    const label = mode === 'delete' ? '移入回收站' : '合并为硬链接'
+    if (!confirm(`将 ${remove.length} 个副本${label}，保留：\n${keep}\n\n回收站可恢复，确认执行？`)) return
+
+    busy = g.id
+    error = ''
+    try {
+      const r = await resolveDedup(keep, remove, mode)
+      lastResult = `${mode === 'delete' ? '已清理' : '已合并'} ${r.merged?.length || 0} 个，释放 ${fmtSize(r.freed_bytes || 0)}` +
+        (r.failed?.length ? `，失败 ${r.failed.length} 个` : '')
+      groups = groups.filter(x => x.id !== g.id)
+      total = Math.max(0, total - 1)
+      await loadStats()
+      if (groups.length === 0 && total > 0) await loadGroups()
+    } catch (e) {
+      error = e.message
+    }
+    busy = ''
+  }
+
+  // 批量按默认策略处理：每组保留默认那一份，其余按当前模式处理。
+  // 这是不可逆操作里风险最高的一条，确认框里把「组数 / 文件数 / 可释放」都摊开。
+  async function resolveAll() {
+    if (groups.length === 0) return
+    let files = 0
+    let bytes = 0
+    for (const g of groups) {
+      const n = removeList(g).length
+      files += n
+      bytes += g.size * n
+    }
+    const label = mode === 'delete' ? '移入回收站' : '合并为硬链接'
+    if (!confirm(
+      `当前页 ${groups.length} 组重复，共 ${files} 个副本将被${label}，可释放 ${fmtSize(bytes)}。\n\n` +
+      `每组保留路径最短的一份。回收站可恢复。确认执行？`
+    )) return
+
+    busy = 'all'
+    error = ''
+    let done = 0
+    let freed = 0
+    let failed = 0
+    for (const g of groups) {
+      const keep = keepOf[g.id]
+      const remove = removeList(g)
+      if (!keep || remove.length === 0) continue
+      try {
+        const r = await resolveDedup(keep, remove, mode)
+        done += r.merged?.length || 0
+        freed += r.freed_bytes || 0
+        failed += r.failed?.length || 0
+      } catch {
+        failed += remove.length
+      }
+    }
+    lastResult = `已处理 ${done} 个文件，释放 ${fmtSize(freed)}` + (failed ? `，失败 ${failed} 个` : '')
+    busy = ''
+    page = 1
+    await Promise.all([loadStats(), loadGroups()])
+  }
+
+  function goPage(p) {
+    if (p < 1 || p > pageCount || p === page) return
+    page = p
+    loadGroups()
+  }
+
+  function fmtSize(bytes) {
+    if (!bytes) return '0 B'
+    const units = ['B', 'KB', 'MB', 'GB', 'TB']
+    const i = Math.floor(Math.log(bytes) / Math.log(1024))
+    return (bytes / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0) + ' ' + units[i]
+  }
+
+  function baseName(p) {
+    return p.split('/').pop()
+  }
+
+  function close(e) {
+    if (e && e.target !== e.currentTarget) return
+    dispatch('close')
+  }
+</script>
+
+<div class="overlay" on:click={close} role="presentation">
+  <div class="panel" role="dialog" aria-label="重复文件">
+    <div class="panel-head">
+      <div class="title">
+        重复文件
+        {#if stats?.groups}
+          <span class="pill warn">{stats.groups.groups} 组 · 可释放 {fmtSize(stats.groups.reclaimable)}</span>
+        {/if}
+      </div>
+      <button class="btn btn-ghost btn-sm" on:click={() => dispatch('close')}>关闭</button>
+    </div>
+
+    <div class="scope">
+      <div class="scope-head">
+        <span>扫描范围（只扫描勾选的目录）</span>
+        <button class="btn btn-ghost btn-sm" on:click={toggleAll} disabled={running}>
+          {selected.length === mounts.length ? '全不选' : '全选'}
+        </button>
+      </div>
+      <div class="scope-list">
+        {#each mounts as m}
+          <label class="scope-item" class:off={!selected.includes(m.name)}>
+            <input type="checkbox" checked={selected.includes(m.name)} disabled={running}
+              on:change={() => toggleMount(m.name)} />
+            <span class="scope-name">{m.name}</span>
+            <span class="scope-path" title={m.path}>{m.path}</span>
+          </label>
+        {/each}
+      </div>
+      <div class="scope-tip">
+        范围越小越快。扫描会读取文件内容计算指纹，大目录（代码、备份）建议排除。
+      </div>
+    </div>
+
+    <div class="action-row">
+      {#if running}
+        <button class="btn btn-ghost btn-sm" on:click={cancelScan}>取消扫描</button>
+      {:else}
+        <button class="btn btn-primary btn-sm" on:click={startScan} disabled={scanning || selected.length === 0}>
+          {scanning ? '启动中…' : '开始扫描'}
+        </button>
+      {/if}
+      <span class="mode">
+        处理方式：
+        <label><input type="radio" bind:group={mode} value="delete" /> 删除（进回收站）</label>
+        <label><input type="radio" bind:group={mode} value="hardlink" /> 合并为硬链接</label>
+      </span>
+    </div>
+
+    {#if running}
+      <div class="progress">
+        <div class="bar" style="width: {percent}%"></div>
+        <span class="progress-text">{job.message || '扫描中'} · {job.done}/{job.total}</span>
+      </div>
+    {/if}
+
+    {#if error}
+      <div class="error">{error}</div>
+    {/if}
+    {#if lastResult}
+      <div class="ok-msg">{lastResult}</div>
+    {/if}
+
+    {#if loading}
+      <div class="state"><div class="spinner"></div></div>
+    {:else if groups.length === 0}
+      <div class="state">
+        {#if stats?.groups?.last_scan_at}
+          没有重复文件。上次扫描：{new Date(stats.groups.last_scan_at).toLocaleString()}
+        {:else}
+          还没有扫描记录。选择范围后点「开始扫描」。
+        {/if}
+      </div>
+    {:else}
+      <div class="result-head">
+        共 {total} 组重复，当前第 {page}/{pageCount} 页
+        <button class="btn btn-danger btn-sm" on:click={resolveAll} disabled={!!busy}>
+          {busy === 'all' ? '处理中…' : `清理本页（${groups.length} 组）`}
+        </button>
+      </div>
+
+      <div class="groups">
+        {#each groups as g (g.id)}
+          <div class="group">
+            <div class="group-head">
+              <span class="group-size">{fmtSize(g.size)} × {g.member_count}</span>
+              <span class="group-reclaim">可释放 {fmtSize(g.reclaimable)}</span>
+              <button class="btn btn-ghost btn-sm" on:click={() => resolveGroup(g)}
+                disabled={!!busy || removeList(g).length === 0}>
+                {busy === g.id ? '处理中…' : (mode === 'delete' ? '清理本组' : '合并本组')}
+              </button>
+            </div>
+            <div class="members">
+              {#each g.members || [] as p}
+                <label class="member" class:keep={keepOf[g.id] === p}>
+                  <input type="radio" bind:group={keepOf[g.id]} value={p} />
+                  {#if IMAGE_EXT.test(p)}
+                    <img class="thumb" src={thumbUrl(p)} alt="" loading="lazy" />
+                  {/if}
+                  <span class="member-path" title={p}>{p}</span>
+                  <span class="member-tag">{keepOf[g.id] === p ? '保留' : '清理'}</span>
+                </label>
+              {/each}
+            </div>
+          </div>
+        {/each}
+      </div>
+
+      {#if pageCount > 1}
+        <div class="pager">
+          <button class="btn btn-ghost btn-sm" on:click={() => goPage(page - 1)} disabled={page <= 1}>上一页</button>
+          <span>{page} / {pageCount}</span>
+          <button class="btn btn-ghost btn-sm" on:click={() => goPage(page + 1)} disabled={page >= pageCount}>下一页</button>
+        </div>
+      {/if}
+    {/if}
+  </div>
+</div>
+
+<style>
+  .overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.35);
+    z-index: 400;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 48px 16px 16px;
+    overflow-y: auto;
+  }
+  .panel {
+    width: min(960px, 100%);
+    background: var(--surface);
+    border-radius: 12px;
+    box-shadow: var(--shadow-lg);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+  }
+  .pill {
+    font-size: 0.75rem;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .pill.warn { background: rgba(245, 158, 11, 0.14); color: var(--warning); }
+
+  .scope {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+    background: var(--surface2);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .scope-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.85rem;
+    color: var(--text2);
+  }
+  .scope-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 6px;
+  }
+  .scope-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 0.85rem;
+    cursor: pointer;
+    overflow: hidden;
+  }
+  .scope-item.off { opacity: 0.55; }
+  .scope-name { font-weight: 500; }
+  .scope-path {
+    flex: 1;
+    font-size: 0.72rem;
+    color: var(--text2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    direction: rtl;
+    text-align: left;
+  }
+  .scope-tip { font-size: 0.75rem; color: var(--text2); }
+
+  .action-row {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-size: 0.85rem;
+    color: var(--text2);
+  }
+  .mode { display: flex; align-items: center; gap: 12px; }
+  .mode label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+
+  .progress {
+    position: relative;
+    height: 22px;
+    background: var(--surface2);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .progress .bar {
+    height: 100%;
+    background: var(--primary);
+    transition: width 0.4s;
+  }
+  .progress-text {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.75rem;
+    color: var(--text);
+  }
+
+  .error {
+    padding: 10px 12px;
+    border-radius: var(--radius);
+    background: rgba(239, 68, 68, 0.1);
+    color: var(--danger);
+    font-size: 0.9rem;
+  }
+  .ok-msg {
+    padding: 10px 12px;
+    border-radius: var(--radius);
+    background: rgba(34, 197, 94, 0.1);
+    color: var(--success);
+    font-size: 0.9rem;
+  }
+
+  .result-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.82rem;
+    color: var(--text2);
+  }
+
+  .groups { display: flex; flex-direction: column; gap: 10px; max-height: 56vh; overflow-y: auto; }
+  .group {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .group-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 0.8rem;
+    color: var(--text2);
+  }
+  .group-size { font-weight: 600; color: var(--text); }
+  .group-reclaim { flex: 1; }
+
+  .members { display: flex; flex-direction: column; gap: 4px; }
+  .member {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    font-size: 0.8rem;
+    cursor: pointer;
+  }
+  .member:hover { background: var(--surface2); }
+  .member.keep { background: rgba(34, 197, 94, 0.08); }
+  .thumb {
+    width: 34px;
+    height: 34px;
+    object-fit: cover;
+    border-radius: 4px;
+    flex: 0 0 auto;
+  }
+  .member-path {
+    flex: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .member-tag { font-size: 0.72rem; color: var(--text2); }
+
+  .pager {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    font-size: 0.85rem;
+    color: var(--text2);
+  }
+
+  .state {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 40px 16px;
+    color: var(--text2);
+    font-size: 0.9rem;
+    text-align: center;
+  }
+</style>

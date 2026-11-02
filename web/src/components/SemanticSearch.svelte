@@ -2,7 +2,7 @@
   import { onMount, onDestroy, createEventDispatcher } from 'svelte'
   import {
     semanticSearch, similarSearch, indexStatus, indexJob,
-    startIndex, cancelIndex, thumbUrl
+    startIndex, cancelIndex, thumbUrl, listMounts
   } from '../lib/api.js'
 
   // seed 非空时直接以图搜图（由文件网格的「找相似」触发）。
@@ -20,11 +20,16 @@
   let status = null
   let job = null
   let timer = null
+  let mounts = []
+  let selected = []
+  let showScope = false
 
   $: running = job && (job.state === 'RUNNING' || job.state === 'PENDING')
   $: percent = running && job.total > 0 ? Math.min(100, (job.done / job.total) * 100) : 0
+  $: coverage = indexByMount(status)
 
   onMount(async () => {
+    await loadMounts()
     await refreshStatus()
     if (seed) {
       query = ''
@@ -33,6 +38,37 @@
   })
 
   onDestroy(() => stopPolling())
+
+  // 索引范围默认全选：新部署的用户不知道「要选目录」这件事，
+  // 默认不选会让按钮看起来是坏的。
+  async function loadMounts() {
+    try {
+      mounts = (await listMounts()) || []
+      const saved = JSON.parse(localStorage.getItem('index_scope') || 'null')
+      const names = mounts.map(m => m.name)
+      selected = Array.isArray(saved) ? names.filter(n => saved.includes(n)) : names
+      if (selected.length === 0) selected = names
+    } catch {
+      mounts = []
+    }
+  }
+
+  function toggleMount(name) {
+    selected = selected.includes(name) ? selected.filter(n => n !== name) : [...selected, name]
+    localStorage.setItem('index_scope', JSON.stringify(selected))
+  }
+
+  function toggleAll() {
+    selected = selected.length === mounts.length ? [] : mounts.map(m => m.name)
+    localStorage.setItem('index_scope', JSON.stringify(selected))
+  }
+
+  // status.mounts 是后端按 bucket 聚合的覆盖情况，按名字索引方便查表。
+  function indexByMount(st) {
+    const map = {}
+    for (const m of st?.mounts || []) map[m.name] = m
+    return map
+  }
 
   async function refreshStatus() {
     try {
@@ -107,8 +143,12 @@
 
   async function handleIndex(full) {
     error = ''
+    if (selected.length === 0) {
+      error = '请至少选择一个索引范围'
+      return
+    }
     try {
-      job = await startIndex(full)
+      job = await startIndex(full, selected)
       startPolling()
       await refreshStatus()
     } catch (e) {
@@ -187,16 +227,55 @@
           已索引 {status?.indexed ?? 0} / {status?.total ?? 0} 张
           {#if status?.failed}· 失败 {status.failed}{/if}
           {#if status?.pending}· 待索引 {status.pending}{/if}
+          · 范围 {selected.length === mounts.length ? '全部目录' : `${selected.length}/${mounts.length} 个目录`}
         </span>
         <div class="index-actions">
+          <button class="btn btn-ghost btn-sm" on:click={() => (showScope = !showScope)}>
+            {showScope ? '收起范围' : '选择范围'}
+          </button>
           {#if running}
             <button class="btn btn-ghost btn-sm" on:click={handleCancel}>取消索引</button>
           {:else}
-            <button class="btn btn-ghost btn-sm" on:click={() => handleIndex(false)}>增量索引</button>
-            <button class="btn btn-ghost btn-sm" on:click={() => handleIndex(true)}>全量重建</button>
+            <button class="btn btn-ghost btn-sm" on:click={() => handleIndex(false)}
+              disabled={selected.length === 0}>增量索引</button>
+            <button class="btn btn-ghost btn-sm" on:click={() => handleIndex(true)}
+              disabled={selected.length === 0}>全量重建</button>
           {/if}
         </div>
       </div>
+
+      {#if showScope}
+        <div class="scope">
+          <div class="scope-head">
+            <span>索引范围（只对勾选的挂载目录建立索引）</span>
+            <button class="btn btn-ghost btn-sm" on:click={toggleAll}>
+              {selected.length === mounts.length ? '全不选' : '全选'}
+            </button>
+          </div>
+          <div class="scope-list">
+            {#each mounts as m}
+              <label class="scope-item" class:off={!selected.includes(m.name)}>
+                <input type="checkbox" checked={selected.includes(m.name)}
+                  on:change={() => toggleMount(m.name)} />
+                <span class="scope-name">{m.name}</span>
+                <span class="scope-meta">
+                  {#if coverage[m.name]}
+                    {coverage[m.name].indexed} / {coverage[m.name].total}
+                  {:else}
+                    未建立索引
+                  {/if}
+                </span>
+              </label>
+            {/each}
+            {#if mounts.length === 0}
+              <div class="scope-empty">没有可用的挂载目录</div>
+            {/if}
+          </div>
+          <div class="scope-tip">
+            索引只覆盖图片。新增文件写入后会自动排队一次增量索引，无需手动触发。
+          </div>
+        </div>
+      {/if}
 
       {#if running}
         <div class="progress">
@@ -305,6 +384,44 @@
     flex-wrap: wrap;
   }
   .index-actions { display: flex; gap: 4px; }
+
+  .scope {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+    background: var(--surface2);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .scope-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.85rem;
+    color: var(--text2);
+  }
+  .scope-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 6px;
+  }
+  .scope-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+  .scope-item.off { opacity: 0.55; }
+  .scope-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .scope-meta { font-size: 0.75rem; color: var(--text2); }
+  .scope-empty { font-size: 0.85rem; color: var(--text2); }
+  .scope-tip { font-size: 0.75rem; color: var(--text2); }
 
   .progress {
     position: relative;

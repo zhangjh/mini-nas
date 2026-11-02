@@ -116,11 +116,14 @@ type scanEntry struct {
 	mtime   int64
 }
 
-// StartScan 启动一次存量扫描。root 为空表示扫描全部挂载点。
+// StartScan 启动一次存量扫描。roots 为空表示扫描全部挂载点。
+//
+// roots 是挂载点名或挂载点下的子路径，可同时传多个：用户按目录分范围扫描时，
+// 分组结果必须一次算完——ReplaceGroups 是全量替换，分多次扫会互相覆盖。
 //
 // 同一时间只允许一个扫描任务：并发扫描会互相覆盖分组结果，且会把磁盘 IO 打满。
 // 若已有任务在跑，直接返回该任务，调用方无需区分「新建」与「复用」。
-func (s *DedupService) StartScan(root string) (*model.Job, error) {
+func (s *DedupService) StartScan(roots []string) (*model.Job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -151,7 +154,7 @@ func (s *DedupService) StartScan(root string) (*model.Job, error) {
 			s.mu.Unlock()
 			cancel()
 		}()
-		if err := s.runScan(ctx, job.ID, root); err != nil {
+		if err := s.runScan(ctx, job.ID, roots); err != nil {
 			log.Printf("dedup scan %s failed: %v", job.ID, err)
 			_ = s.db.FailJob(job.ID, err.Error())
 		}
@@ -204,12 +207,12 @@ func (s *DedupService) ListGroups(page, pageSize int, minReclaim int64) ([]model
 }
 
 // runScan 是扫描主流程。
-func (s *DedupService) runScan(ctx context.Context, jobID, root string) error {
+func (s *DedupService) runScan(ctx context.Context, jobID string, roots []string) error {
 	if err := s.db.SetJobState(jobID, model.JobRunning, "扫描目录"); err != nil {
 		return err
 	}
 
-	entries, err := s.collect(root, func(n int) {
+	entries, err := s.collect(roots, func(n int) {
 		_ = s.db.UpdateJobProgress(jobID, int64(n), 0, fmt.Sprintf("已发现 %d 个文件", n))
 	})
 	if err != nil {
@@ -312,8 +315,8 @@ func (s *DedupService) runScan(ctx context.Context, jobID, root string) error {
 //
 // 服务端自身的缓存目录（缩略图、回收站、模型）必须排除，否则会把
 // 自己产生的文件也算进重复统计。
-func (s *DedupService) collect(root string, onProgress func(int)) ([]scanEntry, error) {
-	roots, err := s.scanRoots(root)
+func (s *DedupService) collect(roots []string, onProgress func(int)) ([]scanEntry, error) {
+	scanDirs, err := s.scanRoots(roots)
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +326,7 @@ func (s *DedupService) collect(root string, onProgress func(int)) ([]scanEntry, 
 		mu      sync.Mutex
 	)
 
-	for _, r := range roots {
+	for _, r := range scanDirs {
 		walkErr := filepath.WalkDir(r.abs, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
 				return nil // 忽略无权限等局部错误
@@ -376,8 +379,12 @@ type scanRoot struct {
 	abs  string
 }
 
-func (s *DedupService) scanRoots(root string) ([]scanRoot, error) {
-	if root == "" || root == "." {
+// scanRoots 把用户选择的虚拟路径解析为可遍历的绝对目录。
+//
+// 空列表表示全部挂载点。子路径（如 "照片/2021"）也支持：ResolveMount
+// 返回挂载名与相对路径，两者拼回去就是该子目录的虚拟前缀。
+func (s *DedupService) scanRoots(roots []string) ([]scanRoot, error) {
+	if len(roots) == 0 {
 		mounts := s.mountSvc.List()
 		if len(mounts) == 0 {
 			return nil, fmt.Errorf("没有可扫描的挂载点")
@@ -396,20 +403,29 @@ func (s *DedupService) scanRoots(root string) ([]scanRoot, error) {
 		return out, nil
 	}
 
-	abs := s.hashSvc.AbsPathOf(root)
-	if abs == "" {
-		return nil, fmt.Errorf("挂载点不存在: %s", root)
+	out := make([]scanRoot, 0, len(roots))
+	for _, root := range roots {
+		root = strings.Trim(strings.TrimSpace(root), "/")
+		if root == "" {
+			continue
+		}
+		abs := s.hashSvc.AbsPathOf(root)
+		if abs == "" {
+			return nil, fmt.Errorf("路径不存在: %s", root)
+		}
+		if info, err := os.Stat(abs); err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("目录不可用: %s", root)
+		}
+		mount, _, _ := s.mountSvc.ResolveMount(root)
+		if mount == nil {
+			return nil, fmt.Errorf("挂载点不存在: %s", root)
+		}
+		out = append(out, scanRoot{name: root, abs: abs})
 	}
-	info, err := os.Stat(abs)
-	if err != nil || !info.IsDir() {
-		return nil, fmt.Errorf("目录不可用: %s", root)
+	if len(out) == 0 {
+		return nil, fmt.Errorf("没有可扫描的目录")
 	}
-
-	mount, mountName, _ := s.mountSvc.ResolveMount(root)
-	if mount == nil {
-		return nil, fmt.Errorf("挂载点不存在: %s", root)
-	}
-	return []scanRoot{{name: mountName, abs: abs}}, nil
+	return out, nil
 }
 
 func (s *DedupService) excluded(abs string) bool {

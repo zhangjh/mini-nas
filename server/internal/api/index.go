@@ -37,14 +37,18 @@ func (h *IndexHandler) Status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, model.APIResponse{OK: true, Data: h.svc.Status()})
 }
 
-// Scan 启动索引任务。body 可选：{"full": true} 忽略 change_token 全量重算。
+// Scan 启动索引任务。
+//
+// body 可选：{"full": true} 忽略 change_token 全量重算；
+// {"mounts": ["照片"]} 只索引指定挂载点，省略则遍历全部挂载点。
 func (h *IndexHandler) Scan(w http.ResponseWriter, r *http.Request) {
 	if !h.ensureAvailable(w) {
 		return
 	}
 
 	var req struct {
-		Full bool `json:"full"`
+		Full   bool     `json:"full"`
+		Mounts []string `json:"mounts"`
 	}
 	if r.ContentLength > 0 {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -53,7 +57,7 @@ func (h *IndexHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	job, err := h.svc.StartScan(req.Full)
+	job, err := h.svc.StartScan(req.Full, req.Mounts)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, model.APIResponse{OK: false, Error: err.Error()})
 		return

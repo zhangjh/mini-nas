@@ -14,6 +14,7 @@
   import UploadDialog from './components/UploadDialog.svelte'
   import StorageSettings from './components/StorageSettings.svelte'
   import SemanticSearch from './components/SemanticSearch.svelte'
+  import DedupPanel from './components/DedupPanel.svelte'
 
   let authed = false
   let loading = true
@@ -24,6 +25,7 @@
   // 语义检索面板：seed 非空表示以图搜图（来自文件网格的「找相似图片」）。
   let showSemantic = false
   let semanticSeed = ''
+  let showDedup = false
 
   isAuthenticated.subscribe(v => authed = v)
 
@@ -267,6 +269,14 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v3"/><path d="M12 18v3"/><path d="M3 12h3"/><path d="M18 12h3"/><circle cx="12" cy="12" r="4"/></svg>
           智能检索
         </button>
+        <button
+          class="btn btn-ghost btn-sm"
+          on:click={() => (showDedup = true)}
+          title="扫描并清理内容重复的文件"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          重复文件
+        </button>
         <button class="btn btn-ghost btn-sm" on:click={() => $showSettings = true}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           存储
@@ -395,6 +405,12 @@
       seed={semanticSeed}
       on:close={() => { showSemantic = false; semanticSeed = '' }}
       on:preview={e => { showSemantic = false; semanticSeed = ''; handlePreview(e.detail) }}
+    />
+  {/if}
+
+  {#if showDedup}
+    <DedupPanel
+      on:close={() => { showDedup = false; loadDir() }}
     />
   {/if}
 {/if}
