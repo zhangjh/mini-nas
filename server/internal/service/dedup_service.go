@@ -238,27 +238,63 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 	}
 
 	candidates := groupBySize(entries)
-	var total int64
+	flat := make([]scanEntry, 0, len(entries))
 	for _, group := range candidates {
-		total += int64(len(group))
+		flat = append(flat, group...)
 	}
-	if total == 0 {
+	if len(flat) == 0 {
 		if err := s.db.ReplaceGroups(nil); err != nil {
 			return err
 		}
 		return s.db.SetJobState(jobID, model.JobDone, "未发现大小相同的文件")
 	}
 
-	_ = s.db.UpdateJobProgress(jobID, 0, total, "计算内容指纹")
+	// ---- 阶段零：复用已落库的全量指纹 ----
+	//
+	// 上一轮扫描的阶段二已经把读过的文件全量 MD5 写进 file_hash，这里整批取
+	// 回来复用，命中的文件完全不碰磁盘。这是「第二次扫描秒级完成」的关键：
+	// 首次扫描的 IO 代价是逃不掉的，但没有任何理由每次都付一遍。
+	//
+	// 判据是「大小 + mtime」双一致。只比大小会漏掉同名同大小但内容被替换的
+	// 情况；只比 mtime 会漏掉 touch 过但内容没变的文件——后者是保守方向，
+	// 顶多多算一次，不会误判。
+	_ = s.db.UpdateJobProgress(jobID, 0, int64(len(flat)), "读取已有指纹")
+
+	paths := make([]string, len(flat))
+	for i, e := range flat {
+		paths[i] = e.virtual
+	}
+	cached, err := s.db.ListFileHashesByPaths(paths)
+	if err != nil {
+		// 缓存读不出来只退化到全量重算，不该让整次扫描失败。
+		log.Printf("dedup scan %s: read cached hashes: %v", jobID, err)
+		cached = nil
+	}
+
+	// byFull 累积「全量 MD5 -> 成员」，是最终成组的唯一来源。
+	//
+	// 缓存命中的文件与本次算出来的文件必须汇到同一个容器：A 命中缓存、
+	// B 是新文件、两者内容相同，只有合并后才会成组。分两个 map 各算各的
+	// 会让这层关系凭空消失。
+	byFull := make(map[string][]scanEntry)
+	need := make([]scanEntry, 0, len(flat))
+	for _, e := range flat {
+		if h, ok := cached[e.virtual]; ok && h.Size == e.size && h.MTime == e.mtime {
+			byFull[h.MD5] = append(byFull[h.MD5], e)
+			continue
+		}
+		need = append(need, e)
+	}
+	reused := len(flat) - len(need)
+	log.Printf("dedup scan %s: 候选 %d 个，复用指纹 %d 个，需读盘 %d 个",
+		jobID, len(flat), reused, len(need))
 
 	var (
 		done     atomic.Int64
 		totalNow atomic.Int64 // 阶段二会换一套分母，用原子量避免与上报协程竞态
 		phase    atomic.Int32 // 1=部分哈希，2=全量校验
-		// results 只在主协程追加，不需要锁。
-		results []model.DupGroup
 	)
-	totalNow.Store(total)
+	totalNow.Store(int64(len(need)))
 
 	// 进度上报放在独立协程，按固定节拍写库。
 	//
@@ -266,78 +302,97 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 	// 页面请求抢写锁，实测把消费端拖到每 7 秒才处理一个文件——磁盘明明在读
 	// 27MB/s，进度却几乎不动。上报是旁路信息，不能挂在数据通路上。
 	stopReport := make(chan struct{})
-	stopped := false
-	stopReporting := func() {
-		if !stopped {
-			stopped = true
-			close(stopReport)
-		}
-	}
+	var stopOnce sync.Once
+	stopReporting := func() { stopOnce.Do(func() { close(stopReport) }) }
 	defer stopReporting()
-	go func() {
-		t := time.NewTicker(time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-stopReport:
-				return
-			case <-t.C:
-				msg := fmt.Sprintf("计算内容指纹 %d/%d", done.Load(), totalNow.Load())
-				if phase.Load() == 2 {
-					msg = fmt.Sprintf("校验重复内容（全量哈希）%d/%d", done.Load(), totalNow.Load())
-				}
-				_ = s.db.UpdateJobProgress(jobID, done.Load(), totalNow.Load(), msg)
-			}
-		}
-	}()
 
-	// ---- 阶段一：全部候选一次性做部分哈希 ----
+	// 全部命中缓存时不必起上报协程：没有读盘进度可报，剩下的成组是毫秒级。
+	if len(need) > 0 {
+		msg := "计算内容指纹"
+		if reused > 0 {
+			// 把复用数写进文案，否则用户看到分母突然从 13895 变成 500
+			// 会以为是漏扫了文件。
+			msg = fmt.Sprintf("计算内容指纹（已复用 %d 个指纹，无需读盘）", reused)
+		}
+		_ = s.db.UpdateJobProgress(jobID, 0, int64(len(need)), msg)
+		go func() {
+			t := time.NewTicker(time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-stopReport:
+					return
+				case <-t.C:
+					msg := fmt.Sprintf("计算内容指纹 %d/%d", done.Load(), totalNow.Load())
+					if phase.Load() == 2 {
+						msg = fmt.Sprintf("校验重复内容（全量哈希）%d/%d", done.Load(), totalNow.Load())
+					}
+					_ = s.db.UpdateJobProgress(jobID, done.Load(), totalNow.Load(), msg)
+				}
+			}
+		}()
+	}
+
+	// ---- 阶段一：全部未命中候选一次性做部分哈希 ----
 	//
 	// 不按大小分组逐组开协程：照片库里同尺寸文件极多，分组后每组常常只有两三个
 	// 文件，四个协程里三个空转，等待与拆建全是纯开销。把全部候选摊平成一个池子，
 	// 并发度才真正跑满——实测冷读 4 并发 7ms/文件，单发 53ms/文件。
-	flat := make([]scanEntry, 0, total)
-	for _, group := range candidates {
-		flat = append(flat, group...)
-	}
-
-	phase1 := s.groupByHash(ctx, flat, true, &done)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-
-	// ---- 阶段二：只对「前 N 字节也相同」的子集做全量哈希 ----
-	//
-	// 小于预筛窗口的文件，部分哈希就是全量哈希，不必再读一遍。
-	var verify []scanEntry
-	for hash, members := range phase1 {
-		if len(members) < 2 {
-			continue
+	if len(need) > 0 {
+		phase1 := s.groupByHash(ctx, need, true, &done)
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if members[0].size <= s.opts.PartialHashBytes {
-			results = append(results, newDupGroup(hash, members))
-			continue
-		}
-		verify = append(verify, members...)
-	}
 
-	if len(verify) > 0 {
-		// 换一套分母：阶段二的文件数远小于阶段一，沿用原分母会让进度条
-		// 一直停在 100% 不动，用户无法判断是在跑还是卡死。
-		phase.Store(int32(2))
-		done.Store(0)
-		totalNow.Store(int64(len(verify)))
-		_ = s.db.UpdateJobProgress(jobID, 0, int64(len(verify)), "校验重复内容（全量哈希）")
-		for hash, members := range s.groupByHash(ctx, verify, false, &done) {
+		// ---- 阶段二：只对「前 N 字节也相同」的子集做全量哈希 ----
+		//
+		// 小于预筛窗口的文件，部分哈希就是全量哈希，不必再读一遍。
+		var verify []scanEntry
+		for hash, members := range phase1 {
 			if len(members) < 2 {
 				continue
 			}
-			results = append(results, newDupGroup(hash, members))
+			if members[0].size <= s.opts.PartialHashBytes {
+				byFull[hash] = append(byFull[hash], members...)
+				continue
+			}
+			verify = append(verify, members...)
+		}
+
+		if len(verify) > 0 {
+			// 换一套分母：阶段二的文件数远小于阶段一，沿用原分母会让进度条
+			// 一直停在 100% 不动，用户无法判断是在跑还是卡死。
+			phase.Store(int32(2))
+			done.Store(0)
+			totalNow.Store(int64(len(verify)))
+			_ = s.db.UpdateJobProgress(jobID, 0, int64(len(verify)), "校验重复内容（全量哈希）")
+
+			// 不能在这里按 len(members) < 2 过滤：某个全量哈希可能只有一个
+			// 成员来自本轮，另一个成员已经在缓存里，过滤会把这一对拆散。
+			// 成组判定统一留到最后。
+			for hash, members := range s.groupByHash(ctx, verify, false, &done) {
+				byFull[hash] = append(byFull[hash], members...)
+			}
 		}
 	}
 
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+
+	// 分母会是 0（全部命中缓存），进度条停在 0% 直到终态才跳满，观感像卡死。
+	// 直接报满，反正接下来的成组是毫秒级。
+	if len(need) == 0 {
+		_ = s.db.UpdateJobProgress(jobID, int64(len(flat)), int64(len(flat)),
+			fmt.Sprintf("指纹全部复用（%d 个），整理结果", reused))
+	}
+
+	results := make([]model.DupGroup, 0, len(byFull))
+	for hash, members := range byFull {
+		if len(members) < 2 {
+			continue
+		}
+		results = append(results, newDupGroup(hash, members))
 	}
 
 	// 先停上报再写终态，否则最后一条「计算内容指纹 x/y」可能覆盖「完成，发现 N 组」。

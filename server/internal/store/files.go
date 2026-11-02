@@ -88,6 +88,52 @@ func (d *DB) GetFileHash(path string) (*model.FileHash, error) {
 	return &h, nil
 }
 
+// ListFileHashesByPaths 批量读取指定虚拟路径的指纹。
+//
+// 扫描开始前用它复用上一轮的结果：命中且 size/mtime 未变的文件不必重新读盘，
+// 第二次扫描的 IO 量因此趋近于零。
+//
+// 分批查询是必需的：SQLite 单条语句的绑定参数有上限（默认 32766），而扫描
+// 动辄上万个路径。批内走主键索引，400 条一批在本地库上是微秒级。
+func (d *DB) ListFileHashesByPaths(paths []string) (map[string]model.FileHash, error) {
+	out := make(map[string]model.FileHash, len(paths))
+	const batch = 400
+
+	for start := 0; start < len(paths); start += batch {
+		end := start + batch
+		if end > len(paths) {
+			end = len(paths)
+		}
+		chunk := paths[start:end]
+		args := make([]any, len(chunk))
+		for i, p := range chunk {
+			args[i] = normPath(p)
+		}
+
+		rows, err := d.Query(`
+			SELECT path, size, mtime, md5, computed_at FROM file_hash
+			WHERE path IN (`+placeholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("list file_hash by paths: %w", err)
+		}
+
+		for rows.Next() {
+			var h model.FileHash
+			if err := rows.Scan(&h.Path, &h.Size, &h.MTime, &h.MD5, &h.ComputedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[h.Path] = h
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
 // FindByMD5 查找内容相同的既有文件，返回其虚拟路径。
 //
 // excludePath 用于排除调用方自身（重复上传同一个文件到同一路径时，
