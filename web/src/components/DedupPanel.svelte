@@ -2,7 +2,7 @@
   import { onMount, onDestroy, createEventDispatcher } from 'svelte'
   import {
     listMounts, startDedupScan, dedupStatus, cancelDedupScan,
-    dedupGroups, dedupStats, resolveDedup, thumbUrl
+    dedupGroups, dedupStats, resolveDedup, thumbUrl, indexStatus
   } from '../lib/api.js'
 
   const dispatch = createEventDispatcher()
@@ -37,14 +37,27 @@
 
   onDestroy(() => stopPolling())
 
-  // 范围默认全选：用户第一眼要看到「能扫什么」，而不是一片空白。
-  // 全选在超大目录上会很慢，所以界面上明确提示可以先只勾媒体目录。
+  // 默认只勾「已有索引的挂载点」——那通常就是用户真正的媒体库。
+  //
+  // 全选看着直观，但把 dev/代码库这类几万文件的目录也纳入，一次扫描要算几十分钟，
+  // 而用户第一眼看到的却是「0 个文件已处理」，像是坏了。没有索引信息时退回全选。
   async function loadMounts() {
     try {
       mounts = (await listMounts()) || []
       const saved = JSON.parse(localStorage.getItem('dedup_scope') || 'null')
       const names = mounts.map(m => m.name)
-      selected = Array.isArray(saved) ? names.filter(n => saved.includes(n)) : names
+      if (Array.isArray(saved)) {
+        selected = names.filter(n => saved.includes(n))
+      } else {
+        let indexed = []
+        try {
+          const st = await indexStatus()
+          indexed = (st?.mounts || []).filter(m => m.total > 0).map(m => m.name)
+        } catch {
+          indexed = []
+        }
+        selected = indexed.length > 0 ? names.filter(n => indexed.includes(n)) : names
+      }
       if (selected.length === 0) selected = names
     } catch (e) {
       mounts = []
@@ -265,7 +278,8 @@
         {/each}
       </div>
       <div class="scope-tip">
-        范围越小越快。扫描会读取文件内容计算指纹，大目录（代码、备份）建议排除。
+        默认只勾选已建索引的目录。范围越小越快：扫描要读取文件内容算指纹，
+        代码库、备份这类大目录请按需勾选。
       </div>
     </div>
 
