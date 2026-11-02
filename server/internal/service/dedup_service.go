@@ -44,11 +44,15 @@ type DedupOptions struct {
 func DefaultDedupOptions() DedupOptions {
 	return DedupOptions{
 		LargeFileThreshold: 50 * 1024 * 1024,
-		PartialHashBytes:   64 * 1024,
-		SamplePoints:       16,
-		SampleBytes:        4 * 1024,
-		MaxScanFiles:       500000,
-		HashWorkers:        4,
+		// 8KB 而非 64KB：/mnt/nas 走 ntfs-3g，blksize=4096，64KB 要 16 次
+		// 4KB 请求，8KB 只要 2 次。整盘 IOPS 只有约 100，读的次数比读的量重要。
+		PartialHashBytes: 8 * 1024,
+		SamplePoints:     16,
+		SampleBytes:      4 * 1024,
+		MaxScanFiles:     500000,
+		// ntfs-3g 是用户态 FUSE，单次请求延迟高，靠并发掩盖延迟比增加单次
+		// 读量有效。8 是实测的拐点，再高收益递减且会和前台请求抢 IO。
+		HashWorkers: 8,
 	}
 }
 
@@ -103,7 +107,7 @@ type DedupService struct {
 
 func NewDedupService(db *store.DB, mountSvc *MountService, hashSvc *HashService, opts DedupOptions, trashDir string) *DedupService {
 	if opts.HashWorkers <= 0 {
-		opts.HashWorkers = 4
+		opts.HashWorkers = 8
 	}
 	if opts.SamplePoints <= 0 {
 		opts.SamplePoints = 16
@@ -239,26 +243,81 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 		return err
 	}
 
+	// 分段计时。ntfs-3g 上各阶段耗时的量级差得很远（遍历分钟级、成组毫秒级），
+	// 不打点就只能看到「整体慢」，没法判断该优化哪一段。
+	started := time.Now()
+	mark := func(stage string) {
+		log.Printf("dedup scan %s: %s 完成，累计 %s",
+			jobID, stage, time.Since(started).Round(time.Millisecond))
+	}
+
 	entries, err := s.collect(dirs, func(n int) {
 		_ = s.db.UpdateJobProgress(jobID, int64(n), 0, fmt.Sprintf("已发现 %d 个文件", n))
 	})
 	if err != nil {
 		return err
 	}
+	mark(fmt.Sprintf("目录遍历（%d 个文件）", len(entries)))
 	if len(entries) > s.opts.MaxScanFiles {
 		return fmt.Errorf("文件数量 %d 超过上限 %d，请缩小扫描范围", len(entries), s.opts.MaxScanFiles)
 	}
 
+	// ---- 同名同大小直接成组（零 IO）----
+	//
+	// 这是整个扫描能在 ntfs-3g 上跑得动的关键。
+	//
+	// /mnt/nas 是 NTFS 经 ntfs-3g 挂载（fuseblk, blksize=4096）：读 64KB 要拆成
+	// 16 次 4KB 请求，实测整盘约 100 IOPS、不到 1MB/s。1.4 万个文件各读 64KB
+	// 就是 22 万次 IO，几十分钟都跑不完。
+	//
+	// 而同步产生的重复文件名完全一致（IMG_0001.jpg 在两个目录各一份），按
+	// basename + 大小分组就能直接定案，一个字节都不用读。这类占绝大多数。
+	//
+	// 代价：同名同大小但内容不同的文件会被判成重复。用户点清理前会看封面图
+	// 核对，delete 模式还有回收站兜底，这个取舍是划算的。
 	candidates := groupBySize(entries)
-	flat := make([]scanEntry, 0, len(entries))
+	var (
+		sameName []model.DupGroup
+		rest     []scanEntry
+	)
 	for _, group := range candidates {
-		flat = append(flat, group...)
+		byName := make(map[string][]scanEntry, len(group))
+		for _, e := range group {
+			name := filepath.Base(e.virtual)
+			byName[name] = append(byName[name], e)
+		}
+		for name, members := range byName {
+			if len(members) >= 2 {
+				sameName = append(sameName, newDupGroup("name:"+name, members))
+				continue
+			}
+			rest = append(rest, members...)
+		}
 	}
-	if len(flat) == 0 {
+
+	log.Printf("dedup scan %s: 同名组 %d 组覆盖 %d 个文件（零 IO），其余 %d 个需读盘",
+		jobID, len(sameName), countMembers(sameName), len(rest))
+	mark("同名分组")
+
+	if len(sameName) == 0 && len(rest) == 0 {
 		if err := s.db.ReplaceGroups(nil); err != nil {
 			return err
 		}
 		return s.db.SetJobState(jobID, model.JobDone, "未发现大小相同的文件")
+	}
+
+	flat := rest
+	if len(flat) == 0 {
+		// 全是同名重复，不必读盘。
+		sort.Slice(sameName, func(i, j int) bool {
+			return sameName[i].Reclaimable > sameName[j].Reclaimable
+		})
+		if err := s.db.ReplaceGroups(sameName); err != nil {
+			return err
+		}
+		return s.db.SetJobState(jobID, model.JobDone,
+			fmt.Sprintf("扫描完成：%d 组重复，可释放 %s（同名直判，未读盘）",
+				len(sameName), humanBytes(sumReclaimable(sameName))))
 	}
 
 	// ---- 阶段零：复用已落库的全量指纹 ----
@@ -402,6 +461,7 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 			byFingerprint[hash] = append(byFingerprint[hash], members...)
 		}
 		flush()
+		mark(fmt.Sprintf("阶段一 前 %d 字节预筛（%d 个文件）", s.opts.PartialHashBytes, len(need)))
 	}
 
 	if ctx.Err() != nil {
@@ -447,13 +507,15 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 			}
 			confirmed = append(confirmed, newDupGroup(hash, members))
 		}
+		mark(fmt.Sprintf("阶段二 等距采样确认（%d 个文件）", len(verify)))
 	}
 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 
-	results := make([]model.DupGroup, 0, len(final)+len(confirmed))
+	results := make([]model.DupGroup, 0, len(sameName)+len(final)+len(confirmed))
+	results = append(results, sameName...)
 	for hash, members := range final {
 		results = append(results, newDupGroup(hash, members))
 	}
@@ -823,6 +885,15 @@ func sumReclaimable(groups []model.DupGroup) int64 {
 		total += g.Reclaimable
 	}
 	return total
+}
+
+// countMembers 统计一组重复分组覆盖的文件数。
+func countMembers(groups []model.DupGroup) int {
+	n := 0
+	for _, g := range groups {
+		n += g.MemberCount
+	}
+	return n
 }
 
 func humanBytes(n int64) string {

@@ -33,11 +33,13 @@ type DedupConfig struct {
 	// 两段式哈希。原先按 50MB 判断，导致 3MB 的照片全部走全量哈希，
 	// 1.4 万张要读 40GB。
 	LargeFileThreshold int64 `json:"large_file_threshold"`
-	// PartialHashBytes 已废弃，保留只为兼容旧配置文件。
+	// PartialHashBytes 预筛窗口大小：只读文件前多少字节来缩小候选。
 	//
-	// 预筛现在改用等距抽样（DedupOptions.SamplePoints / SampleBytes）：
-	// 读取量仍是 64KB 量级，但采样点散布在整个文件里，不会漏掉「头部相同、
-	// 中段不同」的剪辑版视频与同模板文档。
+	// 默认 8KB 而不是 64KB，是被 ntfs-3g 的 IOPS 逼出来的：/mnt/nas 是 NTFS
+	// 经 fuseblk 挂载，blksize=4096，读 64KB 要拆成 16 次 4KB 请求，整盘实测
+	// 约 100 IOPS。8KB 只需 2 次请求，速度差 8 倍。
+	//
+	// 调小只会让更多文件进阶段二（等距采样兜底），不会造成误判。
 	PartialHashBytes int64 `json:"partial_hash_bytes"`
 	// SamplePoints 去重扫描的抽样点数。0 取默认 16。
 	SamplePoints int `json:"sample_points"`
@@ -255,7 +257,7 @@ func (d *DedupConfig) applyDefaults() {
 		d.LargeFileThreshold = 50 * 1024 * 1024
 	}
 	if d.PartialHashBytes <= 0 {
-		d.PartialHashBytes = 64 * 1024
+		d.PartialHashBytes = 8 * 1024
 	}
 	if d.SamplePoints <= 0 {
 		d.SamplePoints = 16
@@ -267,7 +269,7 @@ func (d *DedupConfig) applyDefaults() {
 		d.MaxScanFiles = 500000
 	}
 	if d.HashWorkers <= 0 {
-		d.HashWorkers = 4
+		d.HashWorkers = 8
 	}
 }
 
