@@ -250,10 +250,33 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 		resMu   sync.Mutex
 	)
 
-	report := func() {
-		_ = s.db.UpdateJobProgress(jobID, done.Load(), total,
-			fmt.Sprintf("已计算 %d/%d", done.Load(), total))
+	// 进度上报放在独立协程，按固定节拍写库。
+	//
+	// 之前是在哈希消费循环里直接调 report()：SQLite 一次提交实测 34ms，且要和
+	// 页面请求抢写锁，实测把消费端拖到每 7 秒才处理一个文件——磁盘明明在读
+	// 27MB/s，进度却几乎不动。上报是旁路信息，不能挂在数据通路上。
+	stopReport := make(chan struct{})
+	stopped := false
+	stopReporting := func() {
+		if !stopped {
+			stopped = true
+			close(stopReport)
+		}
 	}
+	defer stopReporting()
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopReport:
+				return
+			case <-t.C:
+				_ = s.db.UpdateJobProgress(jobID, done.Load(), total,
+					fmt.Sprintf("已计算 %d/%d", done.Load(), total))
+			}
+		}
+	}()
 
 	for _, group := range candidates {
 		if ctx.Err() != nil {
@@ -267,7 +290,7 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 			// 阈值是 PartialHashBytes 而不是 LargeFileThreshold：照片库里同尺寸
 			// 文件极多（连拍、同机型），全量哈希等于把整个库完整读一遍。前 64KB
 			// 就能把绝大多数候选分开，IO 量降到 1/50，判等仍由全量哈希负责。
-			partial := s.groupByHash(ctx, group, true, &done, report)
+			partial := s.groupByHash(ctx, group, true, &done)
 			hashed = make(map[string][]scanEntry)
 			for _, sub := range partial {
 				if len(sub) < 2 {
@@ -275,13 +298,13 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 				}
 				// 第二段不计数：done 的语义是「已处理候选数」，两段各计一次会让
 				// 进度超过 total。这一段只对少数仍重复的候选跑，量很小。
-				for k, v := range s.groupByHash(ctx, sub, false, nil, report) {
+				for k, v := range s.groupByHash(ctx, sub, false, nil) {
 					hashed[k] = v
 				}
 			}
 		} else {
 			// 小于预筛窗口时，部分哈希等于全量哈希，直接算一次。
-			hashed = s.groupByHash(ctx, group, false, &done, report)
+			hashed = s.groupByHash(ctx, group, false, &done)
 		}
 
 		for md5sum, members := range hashed {
@@ -311,6 +334,9 @@ func (s *DedupService) runScan(ctx context.Context, jobID string, dirs []scanRoo
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+
+	// 先停上报再写终态，否则最后一条「已计算 x/y」可能覆盖「完成，发现 N 组」。
+	stopReporting()
 
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].Reclaimable > results[j].Reclaimable
@@ -455,7 +481,7 @@ func (s *DedupService) excluded(abs string) bool {
 // partial 为 true 时只读取前 PartialHashBytes 字节。全量哈希的结果会顺带
 // 写入 file_hash 表——扫描本身已经付出了完整的 IO 代价，不落库就等于让
 // 上传去重再算一遍。
-func (s *DedupService) groupByHash(ctx context.Context, entries []scanEntry, partial bool, done *atomic.Int64, report func()) map[string][]scanEntry {
+func (s *DedupService) groupByHash(ctx context.Context, entries []scanEntry, partial bool, done *atomic.Int64) map[string][]scanEntry {
 	type result struct {
 		hash  string
 		entry scanEntry
@@ -506,7 +532,6 @@ func (s *DedupService) groupByHash(ctx context.Context, entries []scanEntry, par
 
 	out := make(map[string][]scanEntry)
 	pending := make([]model.FileHash, 0, hashFlushBatch)
-	lastReport := time.Now()
 
 	flush := func() {
 		if len(pending) == 0 {
@@ -536,12 +561,6 @@ func (s *DedupService) groupByHash(ctx context.Context, entries []scanEntry, par
 
 		if done != nil {
 			done.Add(1)
-		}
-		// 进度按时间上报，不按条数：分组后每组常常只有两三个文件，
-		// 「每 50 条报一次」在小分组里永远不成立，界面会一直停在 0/N。
-		if report != nil && time.Since(lastReport) >= 300*time.Millisecond {
-			report()
-			lastReport = time.Now()
 		}
 	}
 	flush()
