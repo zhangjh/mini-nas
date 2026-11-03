@@ -681,6 +681,7 @@
           on:preview={e => handlePreview(e.detail)}
           on:download={e => downloadFile(e.detail)}
           on:delete={e => handleDelete(e.detail)}
+          on:similar={e => openSemantic(e.detail)}
           on:rename={e => openRename(e.detail)}
           on:move={e => openMove([e.detail])}
           on:select={e => handleSelect(e.detail)}

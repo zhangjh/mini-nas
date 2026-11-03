@@ -1,7 +1,7 @@
 <script>
   import { createEventDispatcher } from 'svelte'
   import Thumb from './Thumb.svelte'
-  import { hasPoster } from '../lib/media.js'
+  import { hasPoster, mediaKind } from '../lib/media.js'
 
   export let files = []
   export let selected = new Set()
@@ -100,6 +100,9 @@
   <div class="context-menu" style="left: {contextMenu.x}px; top: {contextMenu.y}px;" on:click={() => contextMenu = null}>
     {#if !contextMenu.item.is_dir}
       <button on:click={() => { dispatch('preview', contextMenu.item); contextMenu = null }}>预览</button>
+      {#if mediaKind(contextMenu.item.name) === 'image'}
+        <button on:click={() => { dispatch('similar', contextMenu.item.path); contextMenu = null }}>找相似图片</button>
+      {/if}
     {/if}
     <button on:click={() => { dispatch('download', contextMenu.item.path); contextMenu = null }}>下载</button>
     <button on:click={() => { dispatch('rename', contextMenu.item.path); contextMenu = null }}>重命名</button>
