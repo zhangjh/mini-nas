@@ -2,18 +2,14 @@
   import { onMount, onDestroy, createEventDispatcher } from 'svelte'
   import {
     listMounts, startDedupScan, dedupStatus, cancelDedupScan,
-    dedupGroups, dedupStats, resolveDedup, thumbUrl, previewUrl, indexStatus
+    dedupGroups, dedupStats, resolveDedup, previewUrl, indexStatus
   } from '../lib/api.js'
+  import Thumb from './Thumb.svelte'
+  import { mediaKind } from '../lib/media.js'
   import FilePreview from './FilePreview.svelte'
   import TrashPanel from './TrashPanel.svelte'
 
   const dispatch = createEventDispatcher()
-
-  const IMAGE_EXT = /\.(jpe?g|png|gif|webp|bmp|heic|heif)$/i
-  // 视频由服务端 ffmpeg 抽帧当封面（手机拍的 4K 多是 HEVC 10bit，浏览器
-  // 解不了码，前端 <video> 连首帧都出不来）。抽帧失败时只显示播放图标。
-  const VIDEO_EXT = /\.(mp4|m4v|mkv|avi|mov|webm|wmv|flv|ts|m2ts|mts|3gp|mpg|mpeg)$/i
-  const AUDIO_EXT = /\.(mp3|wav|flac|ogg|aac|m4a)$/i
 
   let mounts = []
   let selected = []
@@ -32,9 +28,6 @@
   let busy = ''
   let lastResult = ''
   let previewFile = null
-  // 抽帧失败的视频路径。后端对不支持的容器会返回 404，img 报错后这里记一笔，
-  // 之后只渲染播放图标，避免每次重渲染都再裂一次图。
-  let posterFailed = {}
   let showTrash = false
 
   $: running = job && (job.state === 'RUNNING' || job.state === 'PENDING')
@@ -426,35 +419,15 @@
             </div>
             <div class="members">
               {#each memberList(g) as m (m.path)}
+                {@const kind = mediaKind(m.path)}
                 <label class="member" class:keep={keepOf[g.id] === m.path}>
                   <input type="radio" bind:group={keepOf[g.id]} value={m.path} />
-                  {#if IMAGE_EXT.test(m.path)}
+                  {#if kind !== 'file'}
                     <button type="button" class="thumb thumb-play"
                       on:click|stopPropagation|preventDefault={() => openPreview(m.path, m.mtime)}
-                      title="点击查看大图">
-                      <img class="thumb-poster" src={thumbUrl(m.path)} alt="" loading="lazy" />
-                    </button>
-                  {:else if VIDEO_EXT.test(m.path)}
-                    <button type="button" class="thumb thumb-play"
-                      on:click|stopPropagation|preventDefault={() => openPreview(m.path, m.mtime)}
-                      title="点击播放预览">
-                      {#if !posterFailed[posterPath(g)]}
-                        <img class="thumb-poster" src={thumbUrl(posterPath(g))} alt="" loading="lazy"
-                          on:error={() => (posterFailed = { ...posterFailed, [posterPath(g)]: true })} />
-                      {/if}
-                      <span class="play-badge">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                          <path d="M8 5v14l11-7z" />
-                        </svg>
-                      </span>
-                    </button>
-                  {:else if AUDIO_EXT.test(m.path)}
-                    <button type="button" class="thumb thumb-play"
-                      on:click|stopPropagation|preventDefault={() => openPreview(m.path, m.mtime)}
-                      title="点击播放预览">
-                      <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                        <path d="M8 5v14l11-7z" />
-                      </svg>
+                      title={kind === 'image' ? '点击查看大图' : '点击播放预览'}>
+                      <Thumb path={m.path} poster={kind === 'video' ? posterPath(g) : m.path}
+                        badge={kind === 'video'} />
                     </button>
                   {:else}
                     <span class="thumb thumb-file">{fileExt(m.path)}</span>
@@ -699,25 +672,6 @@
     align-items: center;
     justify-content: center;
   }
-  .thumb-poster {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-  }
-  .play-badge {
-    position: relative;
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    background: rgba(0, 0, 0, 0.55);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    transition: background 0.15s;
-  }
-  .thumb-play:hover .play-badge { background: rgba(0, 0, 0, 0.8); }
   .member-main {
     flex: 1;
     display: flex;

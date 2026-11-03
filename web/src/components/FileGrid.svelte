@@ -1,16 +1,13 @@
 <script>
   import { createEventDispatcher } from 'svelte'
-  import { thumbUrl } from '../lib/api.js'
+  import Thumb from './Thumb.svelte'
+  import { hasPoster, mediaKind } from '../lib/media.js'
 
   export let files = []
   export let selected = new Set()
   const dispatch = createEventDispatcher()
   let contextMenu = null
   let longPressTimer
-
-  function isImage(name) {
-    return /\.(jpg|jpeg|png|gif|webp|bmp)$/i.test(name)
-  }
 
   function formatSize(bytes) {
     if (bytes === 0) return '-'
@@ -64,8 +61,8 @@
               <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
             </svg>
           </div>
-        {:else if isImage(item.name)}
-          <img src={thumbUrl(item.path)} alt={item.name} loading="lazy" />
+        {:else if hasPoster(item.name)}
+          <Thumb path={item.path} name={item.name} alt={item.name} badge />
         {:else}
           <div class="file-icon">
             <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="var(--text2)" stroke-width="1.5">
@@ -87,7 +84,7 @@
   <div class="context-menu" style="left: {contextMenu.x}px; top: {contextMenu.y}px;">
     {#if !contextMenu.item.is_dir}
       <button on:click={() => { dispatch('preview', contextMenu.item); contextMenu = null }}>预览</button>
-      {#if isImage(contextMenu.item.name)}
+      {#if mediaKind(contextMenu.item.name) === 'image'}
         <button on:click={() => { dispatch('similar', contextMenu.item.path); contextMenu = null }}>找相似图片</button>
       {/if}
     {/if}
@@ -148,11 +145,6 @@
     align-items: center;
     justify-content: center;
     background: var(--surface2);
-  }
-  .grid-thumb img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
   }
 
   .dir-icon, .file-icon {

@@ -1,6 +1,7 @@
 <script>
   import { createEventDispatcher } from 'svelte'
-  import { thumbUrl, previewUrl } from '../lib/api.js'
+  import Thumb from './Thumb.svelte'
+  import { hasPoster } from '../lib/media.js'
 
   export let files = []
   export let selected = new Set()
@@ -20,10 +21,6 @@
     const d = new Date(ts)
     const pad = n => String(n).padStart(2, '0')
     return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
-  }
-
-  function isImage(name) {
-    return /\.(jpg|jpeg|png|gif|webp|bmp)$/i.test(name)
   }
 
   function handleClick(item) {
@@ -70,8 +67,8 @@
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#eab308" stroke-width="2">
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
           </svg>
-        {:else if isImage(item.name)}
-          <img class="thumb" src={thumbUrl(item.path)} alt={item.name} loading="lazy" />
+        {:else if hasPoster(item.name)}
+          <Thumb path={item.path} name={item.name} alt={item.name} size={24} radius={4} />
         {:else}
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--text2)" stroke-width="2">
             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
@@ -135,12 +132,6 @@
   .cell-select input { cursor: pointer; width: 16px; height: 16px; }
 
   .cell-icon { width: 28px; flex-shrink: 0; justify-content: center; }
-  .thumb {
-    width: 24px;
-    height: 24px;
-    border-radius: 4px;
-    object-fit: cover;
-  }
 
   .cell-name {
     flex: 1;
