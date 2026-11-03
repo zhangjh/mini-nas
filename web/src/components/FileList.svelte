@@ -134,9 +134,16 @@
 
   .cell { display: flex; align-items: center; min-width: 0; }
 
-  .cell-select input { cursor: pointer; width: 16px; height: 16px; }
+  /* 显式指定列号：移动端 .cell-time 是 display:none，若依赖自动排布，
+     操作列会滑到时间列（宽度 0）上，和大小列重叠。 */
+  .cell-select { grid-column: 1; }
+  .cell-icon { grid-column: 2; justify-content: center; }
+  .cell-name { grid-column: 3; }
+  .cell-size { grid-column: 4; }
+  .cell-time { grid-column: 5; }
+  .cell-actions { grid-column: 6; }
 
-  .cell-icon { justify-content: center; }
+  .cell-select input { cursor: pointer; width: 16px; height: 16px; }
 
   .cell-name {
     overflow: hidden;
@@ -149,6 +156,7 @@
     color: var(--text2);
     font-size: 0.85rem;
     justify-content: flex-end;
+    white-space: nowrap;
   }
 
   .cell-time {
@@ -218,6 +226,7 @@
 
   @media (max-width: 480px) {
     .cell-name { font-size: 0.85rem; }
+    .cell-size { font-size: 0.8rem; }
     .btn-icon-sm { width: 28px; height: 28px; }
   }
 </style>
