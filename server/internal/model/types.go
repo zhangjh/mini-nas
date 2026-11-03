@@ -123,6 +123,40 @@ type DupGroup struct {
 	MemberInfos []DupMember `json:"member_infos,omitempty"`
 }
 
+// TrashItem 是回收站里的一个条目。
+//
+// 回收站按挂载点分散存放（见 service.trashDirName）：每个挂载点根目录下的
+// .mini-nas-trash/<时间戳>/<原虚拟路径>。ID 是绝对路径的 base64，服务端解码
+// 后会校验它确实落在某个已知回收站根之下，防止构造 ID 越界删文件。
+type TrashItem struct {
+	ID string `json:"id"`
+	// Virtual 是删除前的虚拟路径，恢复时按它还原位置。
+	Virtual string `json:"virtual"`
+	Size    int64  `json:"size"`
+	// DeletedAt 从时间戳目录名解析，毫秒。
+	DeletedAt int64 `json:"deleted_at"`
+	// Location 是条目所在回收站，展示用（挂载点名或「服务端数据目录」）。
+	Location string `json:"location"`
+}
+
+// TrashStats 是回收站汇总。
+type TrashStats struct {
+	Count     int   `json:"count"`
+	TotalSize int64 `json:"total_size"`
+}
+
+// TrashResult 是一次恢复或彻底删除的结果。
+type TrashResult struct {
+	Done   []string       `json:"done"`
+	Failed []TrashFailure `json:"failed,omitempty"`
+}
+
+type TrashFailure struct {
+	ID     string `json:"id"`
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
 // JobState 表示后台任务的运行状态。
 type JobState string
 

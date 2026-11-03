@@ -5,6 +5,7 @@
     dedupGroups, dedupStats, resolveDedup, thumbUrl, previewUrl, indexStatus
   } from '../lib/api.js'
   import FilePreview from './FilePreview.svelte'
+  import TrashPanel from './TrashPanel.svelte'
 
   const dispatch = createEventDispatcher()
 
@@ -34,6 +35,7 @@
   // 抽帧失败的视频路径。后端对不支持的容器会返回 404，img 报错后这里记一笔，
   // 之后只渲染播放图标，避免每次重渲染都再裂一次图。
   let posterFailed = {}
+  let showTrash = false
 
   $: running = job && (job.state === 'RUNNING' || job.state === 'PENDING')
   $: percent = running && job.total > 0 ? Math.min(100, (job.done / job.total) * 100) : 0
@@ -332,7 +334,10 @@
           <span class="pill warn">{stats.groups.groups} 组 · 可释放 {fmtSize(stats.groups.reclaimable)}</span>
         {/if}
       </div>
-      <button class="btn btn-ghost btn-sm" on:click={() => dispatch('close')}>关闭</button>
+      <div class="head-actions">
+        <button class="btn btn-ghost btn-sm" on:click={() => (showTrash = true)}>回收站</button>
+        <button class="btn btn-ghost btn-sm" on:click={() => dispatch('close')}>关闭</button>
+      </div>
     </div>
 
     <div class="scope">
@@ -482,6 +487,10 @@
   <FilePreview file={previewFile} on:close={() => (previewFile = null)} />
 {/if}
 
+{#if showTrash}
+  <TrashPanel on:close={() => (showTrash = false)} />
+{/if}
+
 <style>
   .overlay {
     position: fixed;
@@ -509,6 +518,7 @@
     align-items: center;
     justify-content: space-between;
   }
+  .head-actions { display: flex; gap: 6px; }
   .title {
     display: flex;
     align-items: center;

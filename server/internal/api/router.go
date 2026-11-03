@@ -22,6 +22,7 @@ type Deps struct {
 	Users     *service.UserService
 	Hashes    *service.HashService
 	Dedup     *service.DedupService
+	Trash     *service.TrashService
 	ThumbJobs *service.ThumbJobService
 	// Index / Search / AI 三者同时为 nil（AI 未启用）或同时非 nil。
 	Index  *service.IndexService
@@ -50,6 +51,7 @@ func NewRouter(d Deps) http.Handler {
 	fileH := NewFileHandler(d.Files, d.Thumbs, d.Hashes, d.Index, cfg.Dedup, cfg.HostRoot)
 	mountH := NewMountHandler(d.Mounts)
 	dedupH := NewDedupHandler(d.Dedup, d.Hashes, cfg.Dedup.Enabled)
+	trashH := NewTrashHandler(d.Trash)
 	thumbH := NewThumbHandler(d.ThumbJobs)
 	indexH := NewIndexHandler(d.Index, d.AI)
 	searchH := NewSearchHandler(d.Search)
@@ -93,6 +95,12 @@ func NewRouter(d Deps) http.Handler {
 		r.Post("/dedup/resolve", dedupH.Resolve)
 		r.Get("/dedup/stats", dedupH.Stats)
 		r.Get("/dedup/skips", dedupH.Skips)
+
+		// 回收站：清理动作的产物，可恢复或彻底删除
+		r.Get("/trash", trashH.List)
+		r.Post("/trash/restore", trashH.Restore)
+		r.Post("/trash/purge", trashH.Purge)
+		r.Post("/trash/empty", trashH.Empty)
 
 		// 缩略图存量补齐（缩略图本身由 GET /thumb 按需生成）
 		r.Post("/thumb/backfill", thumbH.Backfill)

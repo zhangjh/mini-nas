@@ -309,3 +309,25 @@ export function resolveDedup(keep, remove, mode) {
     body: JSON.stringify({ keep, remove, mode, confirm: true })
   })
 }
+
+// ---- 回收站 ----
+
+export function listTrash() {
+  return request('GET', '/trash')
+}
+
+export function restoreTrash(ids) {
+  return request('POST', '/trash/restore', {
+    body: JSON.stringify({ ids })
+  })
+}
+
+export function purgeTrash(ids) {
+  return request('POST', '/trash/purge', {
+    body: JSON.stringify({ ids })
+  })
+}
+
+export function emptyTrash() {
+  return request('POST', '/trash/empty', { body: JSON.stringify({}) })
+}

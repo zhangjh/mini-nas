@@ -107,6 +107,9 @@ func main() {
 		ExcludePaths:       excludedPaths(cfg),
 	}
 	dedupSvc := service.NewDedupService(db, mountSvc, hashSvc, dedupOpts, cfg.TrashDir())
+	// 回收站按挂载点分散（就地 rename 才快），legacyDir 兜住旧版统一目录，
+	// 升级前删掉的文件仍然能在这里看到并恢复。
+	trashSvc := service.NewTrashService(mountSvc, hashSvc, cfg.TrashDir())
 
 	thumbJobs := service.NewThumbJobService(
 		db, mountSvc, thumbSvc, fileSvc,
@@ -170,6 +173,7 @@ func main() {
 		Users:     userSvc,
 		Hashes:    hashSvc,
 		Dedup:     dedupSvc,
+		Trash:     trashSvc,
 		ThumbJobs: thumbJobs,
 		Index:     indexSvc,
 		Search:    searchSvc,
