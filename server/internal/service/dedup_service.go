@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -64,7 +65,21 @@ const (
 	ResolveHardlink ResolveMode = "hardlink"
 	// ResolveDelete 把冗余副本移入回收站，可恢复。
 	ResolveDelete ResolveMode = "delete"
+	// ResolvePurge 直接删除，不进回收站。给「确认无疑、不想白占一份空间」
+	// 的场景用：回收站要和源文件同挂载点才能秒移（见 moveToTrash），
+	// 而直接删除只动元数据，在 ntfs-3g 上也是毫秒级。
+	ResolvePurge ResolveMode = "purge"
 )
+
+// trashDirName 是挂载点内回收站的目录名。
+//
+// 不能把所有回收站都放在服务端数据目录（DataDir/trash）：容器里 /data 与
+// /host 是两个独立挂载点，rename(2) 跨挂载点必然返回 EXDEV，哪怕底下是同一块
+// 磁盘。这时 os.Rename 会失败，代码退化成整文件复制——50MB 实测 1 秒，
+// 1.3GB 的视频就是 26 秒，一页 20 组足以让用户以为「删不动」。
+//
+// 所以跨挂载点时就地建隐藏回收站，与源文件同挂载点，rename 直接生效。
+const trashDirName = ".mini-nas-trash"
 
 // ResolveRequest 是一次清理请求。
 type ResolveRequest struct {
@@ -560,6 +575,11 @@ func (s *DedupService) collect(scanDirs []scanRoot, onProgress func(int)) ([]sca
 				return nil
 			}
 			if d.IsDir() {
+				// 就地回收站不参与扫描：里面全是用户已经决定清理的副本，
+				// 再扫进来会重新成组，而且会越积越多。
+				if d.Name() == trashDirName {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 
@@ -748,7 +768,7 @@ func (s *DedupService) Resolve(req ResolveRequest) (*ResolveResult, error) {
 	if req.Mode == "" {
 		req.Mode = ResolveHardlink
 	}
-	if req.Mode != ResolveHardlink && req.Mode != ResolveDelete {
+	if req.Mode != ResolveHardlink && req.Mode != ResolveDelete && req.Mode != ResolvePurge {
 		return nil, fmt.Errorf("不支持的处理方式: %s", req.Mode)
 	}
 
@@ -786,6 +806,8 @@ func (s *DedupService) Resolve(req ResolveRequest) (*ResolveResult, error) {
 			opErr = hardlinkOver(keepAbs, abs)
 		case ResolveDelete:
 			opErr = s.moveToTrash(abs, p, ts)
+		case ResolvePurge:
+			opErr = os.Remove(abs)
 		}
 		if opErr != nil {
 			result.Failed = append(result.Failed, ResolveFailure{Path: p, Reason: opErr.Error()})
@@ -793,7 +815,7 @@ func (s *DedupService) Resolve(req ResolveRequest) (*ResolveResult, error) {
 		}
 
 		result.Merged = append(result.Merged, p)
-		if req.Mode == ResolveDelete {
+		if req.Mode == ResolveDelete || req.Mode == ResolvePurge {
 			result.FreedBytes += size
 			_ = s.hashSvc.Forget(p)
 		}
@@ -827,19 +849,65 @@ func hardlinkOver(src, dst string) error {
 }
 
 // moveToTrash 把文件移入回收站，保留原虚拟路径结构便于恢复。
+//
+// 优先放服务端数据目录下的统一回收站。但容器里 /data 与 /host 是两个独立
+// 挂载点，rename(2) 只要跨挂载点就返回 EXDEV，哪怕底下是同一块磁盘
+// （实测 st_dev 相同，inode 却变了，说明走的是复制）。这时改到源文件所在
+// 挂载点内建 .mini-nas-trash——同挂载点内 rename 只动元数据，1.3GB 的
+// 视频也是毫秒级。
+//
+// 只有就地 rename 也失败时才退化为复制后删源：慢，但至少不丢文件。
 func (s *DedupService) moveToTrash(abs, virtual, ts string) error {
-	dst := filepath.Join(s.trashDir, ts, filepath.FromSlash(virtual))
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	if err := os.Rename(abs, dst); err == nil {
+	rel := filepath.FromSlash(virtual)
+
+	dst := filepath.Join(s.trashDir, ts, rel)
+	err := renameInto(abs, dst)
+	if err == nil {
 		return nil
 	}
-	// 跨文件系统时退化为复制后删除。
+	if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+
+	if root := s.mountRootOf(virtual); root != "" {
+		local := filepath.Join(root, trashDirName, ts, rel)
+		if err := renameInto(abs, local); err == nil {
+			return nil
+		}
+	}
+
 	if err := copyFile(abs, dst); err != nil {
 		return err
 	}
 	return os.Remove(abs)
+}
+
+// renameInto 建好父目录后 rename。
+func renameInto(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return os.Rename(src, dst)
+}
+
+// mountRootOf 返回虚拟路径所属挂载点在进程内的绝对根。
+//
+// 用 AbsPathOf 减去相对路径得到，而不是拼 HOST_ROOT：本地挂载（默认上传
+// 目录）本身就挂在容器内，再叠 HOST_ROOT 会得到不存在的路径。
+func (s *DedupService) mountRootOf(virtual string) string {
+	abs := s.hashSvc.AbsPathOf(virtual)
+	if abs == "" {
+		return ""
+	}
+	_, _, rel := s.mountSvc.ResolveMount(virtual)
+	if rel == "" {
+		return abs
+	}
+	root := strings.TrimSuffix(abs, string(filepath.Separator)+filepath.FromSlash(rel))
+	if root == "" || root == abs {
+		return ""
+	}
+	return root
 }
 
 // newDupGroup 把同一指纹下的成员组装成一个重复组。

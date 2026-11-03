@@ -139,6 +139,16 @@
   }
 
   // 非图片文件没有缩略图，用扩展名占位，避免整行左边缘参差不齐。
+  // 同组成员内容相同，抽出来的封面必然一样：统一用第一个成员的地址，
+  // 浏览器只发一次请求，省掉 N-1 次 ffmpeg。
+  //
+  // 这是打开面板时最吃 CPU 的部分——一页 20 组、每组 2~3 个视频，逐个抽帧
+  // 就是几十个 ffmpeg 进程排队，前台请求全被拖慢。
+  function posterPath(g) {
+    const list = memberList(g)
+    return list.length ? list[0].path : ''
+  }
+
   function fileExt(p) {
     const i = p.lastIndexOf('.')
     return i > 0 ? p.slice(i + 1).toUpperCase().slice(0, 4) : 'FILE'
@@ -201,14 +211,19 @@
     return (g.members || []).filter(p => p !== keep)
   }
 
-  // 两种处理方式的可逆性差别很大，确认文案必须分开写：
-  // delete 进回收站，按原虚拟路径可以恢复；hardlink 是拿保留文件覆盖待删
-  // 路径，原数据当场消失，没有任何撤销入口。之前两种模式都写「回收站可恢复」，
-  // hardlink 下等于骗用户。
+  // 三种处理方式的可逆性差别很大，确认文案必须分开写：
+  // delete 进回收站，按原虚拟路径可以恢复；purge 直接 unlink，没有回收站；
+  // hardlink 是拿保留文件覆盖待删路径，原数据当场消失。
   function modeTip(m) {
-    return m === 'delete'
-      ? '文件将移入回收站，可按原路径恢复。'
-      : '⚠️ 硬链接不可撤销：被合并的路径会直接指向保留文件的数据，原内容立即消失，回收站救不回来。'
+    if (m === 'delete') return '文件将移入回收站，可按原路径恢复。'
+    if (m === 'purge') return '⚠️ 直接删除不进回收站，删除后无法恢复。'
+    return '⚠️ 硬链接不可撤销：被合并的路径会直接指向保留文件的数据，原内容立即消失，回收站救不回来。'
+  }
+
+  function modeVerb(m) {
+    if (m === 'delete') return '移入回收站'
+    if (m === 'purge') return '直接删除'
+    return '合并为硬链接'
   }
 
   async function resolveGroup(g) {
@@ -216,14 +231,14 @@
     const remove = removeList(g)
     if (!keep || remove.length === 0) return
 
-    const label = mode === 'delete' ? '移入回收站' : '合并为硬链接'
+    const label = modeVerb(mode)
     if (!confirm(`将 ${remove.length} 个副本${label}，保留：\n${keep}\n\n${modeTip(mode)}\n\n确认执行？`)) return
 
     busy = g.id
     error = ''
     try {
       const r = await resolveDedup(keep, remove, mode)
-      lastResult = `${mode === 'delete' ? '已清理' : '已合并'} ${r.merged?.length || 0} 个，释放 ${fmtSize(r.freed_bytes || 0)}` +
+      lastResult = `${mode === 'hardlink' ? '已合并' : '已清理'} ${r.merged?.length || 0} 个，释放 ${fmtSize(r.freed_bytes || 0)}` +
         (r.failed?.length ? `，失败 ${r.failed.length} 个` : '')
       groups = groups.filter(x => x.id !== g.id)
       total = Math.max(0, total - 1)
@@ -246,7 +261,7 @@
       files += n
       bytes += g.size * n
     }
-    const label = mode === 'delete' ? '移入回收站' : '合并为硬链接'
+    const label = modeVerb(mode)
     if (!confirm(
       `当前页 ${groups.length} 组重复，共 ${files} 个副本将被${label}，可释放 ${fmtSize(bytes)}。\n\n` +
       `每组保留修改时间最早的一份。\n${modeTip(mode)}\n\n确认执行？`
@@ -354,6 +369,7 @@
       <span class="mode">
         处理方式：
         <label><input type="radio" bind:group={mode} value="delete" /> 删除（进回收站）</label>
+        <label><input type="radio" bind:group={mode} value="purge" /> 直接删除</label>
         <label><input type="radio" bind:group={mode} value="hardlink" /> 合并为硬链接</label>
       </span>
     </div>
@@ -400,7 +416,7 @@
               <span class="group-reclaim">可释放 {fmtSize(g.reclaimable)}</span>
               <button class="btn btn-ghost btn-sm" on:click={() => resolveGroup(g)}
                 disabled={!!busy || removeList(g).length === 0}>
-                {busy === g.id ? '处理中…' : (mode === 'delete' ? '清理本组' : '合并本组')}
+                {busy === g.id ? '处理中…' : (mode === 'hardlink' ? '合并本组' : '清理本组')}
               </button>
             </div>
             <div class="members">
@@ -416,9 +432,9 @@
                     <button type="button" class="thumb thumb-play"
                       on:click|stopPropagation|preventDefault={() => openPreview(m.path, m.mtime)}
                       title="点击播放预览">
-                      {#if !posterFailed[m.path]}
-                        <img class="thumb-poster" src={thumbUrl(m.path)} alt="" loading="lazy"
-                          on:error={() => (posterFailed = { ...posterFailed, [m.path]: true })} />
+                      {#if !posterFailed[posterPath(g)]}
+                        <img class="thumb-poster" src={thumbUrl(posterPath(g))} alt="" loading="lazy"
+                          on:error={() => (posterFailed = { ...posterFailed, [posterPath(g)]: true })} />
                       {/if}
                       <span class="play-badge">
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">

@@ -765,6 +765,12 @@ func (s *IndexService) walk(scope []string, onFound func(int)) ([]indexCandidate
 				if p == root {
 					return nil
 				}
+				// 就地回收站（去重清理时建在挂载点内的 .mini-nas-trash）
+				// 不该进索引：里面全是等着被删的副本，索引它们纯属浪费
+				// 算力，还会让语义检索结果里冒出本该消失的文件。
+				if d.Name() == trashDirName {
+					return fs.SkipDir
+				}
 				info, ierr := d.Info()
 				if ierr != nil {
 					return nil
