@@ -63,9 +63,15 @@ RUN CGO_ENABLED=1 go build -tags libjpeg -ldflags="-s -w" -o mini-nas-server ./c
 
 # ---- 运行阶段 ----
 FROM debian-base
+# ffmpeg 用于给视频抽封面帧。必须放在服务端：手机拍的 4K 素材普遍是
+# HEVC Main10，Chrome / Firefox 根本解不了码，前端 <video> 连首帧都出不来，
+# 去重面板只能看到一个播放按钮，没法判断两份副本是不是同一个片子。
+#
+# 只在用户真的打开预览时按需抽帧（见 ThumbnailService.generateVideo），
+# 不参与批量补齐——给整个媒体库的视频抽帧是几十分钟的事，没人愿意等。
 RUN apt-get -o Acquire::ForceIPv4=true update \
  && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
-      ca-certificates tzdata libjpeg62-turbo \
+      ca-certificates tzdata libjpeg62-turbo ffmpeg \
  && rm -rf /var/lib/apt/lists/*
 
 # iGPU 用户态驱动。OpenVINO 的 GPU 插件优先走 Level Zero，没有就走 OpenCL，

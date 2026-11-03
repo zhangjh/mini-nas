@@ -1,19 +1,45 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
 	"image"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/disintegration/imaging"
 	"github.com/zhangjh/mini-nas/server/internal/imgcodec"
 )
+
+// videoExts 走 ffmpeg 抽帧的容器格式。
+//
+// 抽帧只能在服务端做：手机拍的 4K 素材普遍是 HEVC Main10，Chrome / Firefox
+// 根本解不了码，前端 <video> 连首帧都显示不出来。ffmpeg 不受这个限制，
+// 一份 HEVC 10bit 也能抽出正常的 JPEG。
+var videoExts = map[string]bool{
+	".mp4": true, ".m4v": true, ".mov": true, ".mkv": true, ".avi": true,
+	".webm": true, ".wmv": true, ".flv": true, ".ts": true, ".m2ts": true,
+	".mts": true, ".3gp": true, ".mpg": true, ".mpeg": true,
+}
+
+func isVideoPath(p string) bool {
+	return videoExts[strings.ToLower(filepath.Ext(p))]
+}
+
+// videoSem 限制同时运行的 ffmpeg 进程数。
+//
+// 去重面板一页可能有几十个视频成员，懒加载会同时触发几十次抽帧请求。
+// 不限流会把 CPU 打满，每个进程都变慢，反而更容易超时——4K 素材单帧解码
+// 本来就不轻。2 个并发足够把等待压住，又不至于互相拖累。
+var videoSem = make(chan struct{}, 2)
 
 // ThumbnailService 负责生成与缓存图片缩略图。
 //
@@ -80,6 +106,9 @@ func (s *ThumbnailService) fresh(srcPath, dst string) bool {
 
 // generate 解码源文件并写入缓存，返回缓存路径。
 func (s *ThumbnailService) generate(srcPath string) (string, error) {
+	if isVideoPath(srcPath) {
+		return s.generateVideo(srcPath)
+	}
 	if !imgcodec.Supports(srcPath) {
 		return "", nil
 	}
@@ -95,6 +124,69 @@ func (s *ThumbnailService) generate(srcPath string) (string, error) {
 		return "", err
 	}
 	return dst, nil
+}
+
+// generateVideo 用 ffmpeg 抽一帧作为视频封面。
+//
+// -ss 放在 -i 之前是「输入定位」：直接 seek 到目标时间附近的关键帧再解码，
+// 不必从头解整段。1.3GB 的 4K 素材也就几百毫秒，而不是几十秒。
+func (s *ThumbnailService) generateVideo(srcPath string) (string, error) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		// 没装 ffmpeg 就当作不支持：调用方返回 404，前端退回播放按钮，
+		// 不影响其他功能。
+		return "", nil
+	}
+
+	videoSem <- struct{}{}
+	defer func() { <-videoSem }()
+
+	dst := s.CachePath(srcPath)
+	tmp := dst + ".tmp"
+	defer os.Remove(tmp)
+
+	// 1 秒处取帧，避开不少设备的开头黑场；短于 1 秒的片子会抽不出东西，
+	// 再用 0 秒重试一次。
+	var lastErr error
+	for _, seek := range []string{"1", "0"} {
+		if err := s.runFFmpeg(srcPath, tmp, seek); err != nil {
+			lastErr = err
+			continue
+		}
+		// ffmpeg 偶尔会「成功」但写出 0 字节（seek 越界、容器索引损坏），
+		// 这种结果当成失败，否则缓存里会留一张打不开的空图。
+		if info, err := os.Stat(tmp); err != nil || info.Size() == 0 {
+			lastErr = fmt.Errorf("ffmpeg 输出为空 (seek=%s)", seek)
+			continue
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			return "", err
+		}
+		return dst, nil
+	}
+	return "", fmt.Errorf("抽帧失败 %s: %w", srcPath, lastErr)
+}
+
+func (s *ThumbnailService) runFFmpeg(srcPath, dst, seek string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	size := s.MaxSize
+	args := []string{
+		"-nostdin", "-v", "error",
+		"-ss", seek,
+		"-i", srcPath,
+		"-frames:v", "1",
+		"-vf", fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease", size, size),
+		"-q:v", "4",
+		"-f", "mjpeg", "-y", dst,
+	}
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 // fit 等比缩放到 MaxSize 见方的框内；已经足够小的图不放大。
