@@ -175,8 +175,13 @@
         {#if mediaError}
           <div class="preview-error">图片加载失败</div>
         {:else}
-          <img src={mediaSrc} alt={file.name} class="preview-image" style={imgStyle}
-            decoding="async" on:load={() => (imgLoaded = true)} on:error={handleMediaError} />
+          <!-- 按文件重建 <img>：同一个元素只换 src 时，浏览器在新图解码完成前
+               会继续画旧图，把缩略图占位完全盖住，切换时就会新旧图重叠。
+               重建后元素没有旧内容，加载期间直接显示缩略图背景。 -->
+          {#key file.path}
+            <img src={mediaSrc} alt={file.name} class="preview-image" style={imgStyle}
+              decoding="async" on:load={() => (imgLoaded = true)} on:error={handleMediaError} />
+          {/key}
         {/if}
       {:else if type === 'video'}
         {#if mediaError}
