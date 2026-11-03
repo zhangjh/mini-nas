@@ -34,6 +34,17 @@
   let textContent = ''
   let loadingText = false
   let mediaError = false
+  let mediaLoading = false
+
+  // 媒体地址只在 file 变化时重算，版本号用文件 mtime。
+  //
+  // 不能写成内联的 src={previewUrl(file.path)}：previewUrl 里带时间戳，任何
+  // 一次组件更新都会生成新 URL，浏览器视为另一个资源，已缓冲的字节全部作废。
+  // 对 1.3GB 的视频来说，关掉再打开等于从头 Range 一遍。
+  //
+  // 用 mtime 当版本号既不会误用旧缓存（文件改了 mtime 就变），又能复用没变过的。
+  // mod_time 来自文件列表，mtime 来自去重面板的成员信息。
+  $: mediaSrc = previewUrl(file.path, file.mod_time || file.mtime)
 
   // Reset error state when file changes (e.g. navigating between images).
   $: file, mediaError = false
@@ -101,7 +112,7 @@
         {#if mediaError}
           <div class="preview-error">图片加载失败</div>
         {:else}
-          <img src={previewUrl(file.path)} alt={file.name} class="preview-image" on:error={handleMediaError} />
+          <img src={mediaSrc} alt={file.name} class="preview-image" on:error={handleMediaError} />
         {/if}
       {:else if type === 'video'}
         {#if mediaError}
@@ -114,7 +125,14 @@
             <button class="btn btn-primary" on:click={downloadCurrent}>下载后用本地播放器打开</button>
           </div>
         {:else}
-          <video class="preview-video" src={previewUrl(file.path)} controls autoplay on:error={handleMediaError}></video>
+          <video class="preview-video" src={mediaSrc} controls autoplay preload="metadata"
+            on:waiting={() => (mediaLoading = true)}
+            on:playing={() => (mediaLoading = false)}
+            on:loadeddata={() => (mediaLoading = false)}
+            on:error={handleMediaError}></video>
+          {#if mediaLoading}
+            <div class="media-loading"><div class="spinner"></div></div>
+          {/if}
         {/if}
       {:else if type === 'audio'}
         <div class="audio-player">
@@ -124,7 +142,7 @@
             <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="1.5">
               <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
             </svg>
-            <audio src={previewUrl(file.path)} controls autoplay on:error={handleMediaError}></audio>
+            <audio src={mediaSrc} controls autoplay on:error={handleMediaError}></audio>
           {/if}
         </div>
       {:else if type === 'pdf'}
@@ -248,6 +266,17 @@
   .preview-video {
     width: 100%;
     max-height: 80vh;
+  }
+
+  /* 大文件在慢盘上起播要等一会儿，黑屏容易被当成打不开。 */
+  .media-loading {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.35);
+    pointer-events: none;
   }
 
   .audio-player {

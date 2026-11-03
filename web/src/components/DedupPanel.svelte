@@ -291,8 +291,11 @@
 
   // 复用 FilePreview 播放视频/音频：它内部用 previewUrl 拉流，后端 Preview
   // 走 http.ServeContent，支持 Range，可以拖动进度条。
-  function openPreview(path) {
-    previewFile = { path, name: baseName(path), is_dir: false }
+  //
+  // mtime 一起带过去当缓存版本号：内容没变时 URL 不变，浏览器能接着用已缓冲
+  // 的字节；关掉再打开不用从头拉一遍。
+  function openPreview(path, mtime) {
+    previewFile = { path, name: baseName(path), is_dir: false, mtime }
   }
 
   function close(e) {
@@ -407,7 +410,7 @@
                     </a>
                   {:else if MEDIA_EXT.test(m.path)}
                     <button type="button" class="thumb thumb-play"
-                      on:click|stopPropagation|preventDefault={() => openPreview(m.path)}
+                      on:click|stopPropagation|preventDefault={() => openPreview(m.path, m.mtime)}
                       title="点击播放预览">
                       <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                         <path d="M8 5v14l11-7z" />

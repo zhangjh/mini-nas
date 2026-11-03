@@ -156,8 +156,16 @@ export function downloadFile(path) {
   }
 }
 
-export function previewUrl(path) {
-  const params = new URLSearchParams({ path, t: Date.now(), token: getToken() || '' })
+// previewUrl 生成预览地址。
+//
+// version 决定缓存能否复用：传文件 mtime 时，内容没变 URL 就不变，浏览器可以
+// 接着用已缓冲的字节；不传则退化为当前时间戳，等于每次都是全新资源。
+//
+// 视频尤其在意这一点——1.3GB 的片子如果每次打开都换 URL，浏览器会把缓冲
+// 全丢掉从头 Range 一遍，关掉再开等于重下。
+export function previewUrl(path, version) {
+  const params = new URLSearchParams({ path, token: getToken() || '' })
+  params.set('t', version || Date.now())
   return `${BASE}/files/preview?${params}`
 }
 
