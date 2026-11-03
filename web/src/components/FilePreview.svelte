@@ -36,11 +36,14 @@
   let mediaError = false
   let mediaLoading = false
   let posterFailed = false
+  // 缩略图只在原图加载完成前占位。横图缩略图配竖图原图时，背景是 contain
+  // 铺满整个展示框，不撤掉就会在竖图两侧留下一圈横图残影。
+  let imgLoaded = false
 
   // 图片加载完成前，先用列表页已经缓存过的小缩略图占位：
   // 原图动辄几 MB（手机 12MP 起），打开预览不该先黑屏等网络。
   // thumbUrl 与文件列表里用的是同一个地址，命中浏览器缓存。
-  $: imgStyle = type === 'image'
+  $: imgStyle = type === 'image' && !imgLoaded
     ? `background-image:url("${thumbUrl(file.path)}")`
     : ''
 
@@ -75,7 +78,7 @@
   $: mediaSrc = previewUrl(file.path, file.mod_time || file.mtime)
 
   // Reset error state when file changes (e.g. navigating between images).
-  $: file, mediaError = false, posterFailed = false
+  $: file, mediaError = false, posterFailed = false, imgLoaded = false
 
   $: if (type === 'image' && imageFiles.length && currentIndex >= 0) preloadNeighbors()
 
@@ -143,7 +146,7 @@
           <div class="preview-error">图片加载失败</div>
         {:else}
           <img src={mediaSrc} alt={file.name} class="preview-image" style={imgStyle}
-            decoding="async" on:error={handleMediaError} />
+            decoding="async" on:load={() => (imgLoaded = true)} on:error={handleMediaError} />
         {/if}
       {:else if type === 'video'}
         {#if mediaError}
