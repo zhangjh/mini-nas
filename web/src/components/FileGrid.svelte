@@ -101,7 +101,10 @@
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
     gap: 8px;
-    padding: 8px;
+    width: 100%;
+    max-width: var(--page-max);
+    margin: 0 auto;
+    padding: 8px var(--page-pad);
   }
 
   .grid-item {
@@ -203,7 +206,7 @@
     .grid {
       grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
       gap: 6px;
-      padding: 6px;
+      padding: 6px var(--page-pad);
     }
     .grid-check { opacity: 1; }
   }

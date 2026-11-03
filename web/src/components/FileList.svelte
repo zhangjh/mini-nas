@@ -112,30 +112,33 @@
 <style>
   .file-list {
     user-select: none;
+    width: 100%;
+    max-width: var(--page-max);
+    margin: 0 auto;
+    padding: 0 var(--page-pad);
   }
 
   .file-row {
-    display: flex;
+    display: grid;
+    /* 与 App 中表头共用 --list-cols，列宽变化时两边同步，保证名称/大小/时间对齐。 */
+    grid-template-columns: var(--list-cols);
+    column-gap: var(--col-gap);
     align-items: center;
-    padding: 10px 16px;
+    padding: 10px 0;
     border-bottom: 1px solid var(--border);
     cursor: pointer;
     transition: background 0.1s;
-    gap: 8px;
   }
   .file-row:hover { background: var(--surface2); }
   .file-row.selected { background: rgba(59,130,246,0.08); }
 
-  .cell { display: flex; align-items: center; }
+  .cell { display: flex; align-items: center; min-width: 0; }
 
-  .cell-select { width: 32px; flex-shrink: 0; }
   .cell-select input { cursor: pointer; width: 16px; height: 16px; }
 
-  .cell-icon { width: 28px; flex-shrink: 0; justify-content: center; }
+  .cell-icon { justify-content: center; }
 
   .cell-name {
-    flex: 1;
-    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -143,16 +146,12 @@
   }
 
   .cell-size {
-    width: 80px;
-    flex-shrink: 0;
     color: var(--text2);
     font-size: 0.85rem;
     justify-content: flex-end;
   }
 
   .cell-time {
-    width: 140px;
-    flex-shrink: 0;
     color: var(--text2);
     font-size: 0.85rem;
   }
@@ -160,6 +159,7 @@
   .cell-actions {
     display: flex;
     gap: 2px;
+    justify-content: flex-end;
     opacity: 0;
     transition: opacity 0.15s;
   }
@@ -212,13 +212,12 @@
 
   @media (max-width: 768px) {
     .cell-time { display: none; }
-    .cell-size { width: 60px; font-size: 0.8rem; }
-    .file-row { padding: 12px 12px; }
+    .file-row { padding: 12px 0; }
     .cell-actions { opacity: 1; }
   }
 
   @media (max-width: 480px) {
-    .cell-select { width: 28px; }
     .cell-name { font-size: 0.85rem; }
+    .btn-icon-sm { width: 28px; height: 28px; }
   }
 </style>

@@ -422,6 +422,7 @@
 {:else}
   <div class="app">
     <header class="header">
+      <div class="header-inner">
       <div class="header-left">
         <img src="/logo.png" alt="Mini-NAS" class="logo-img" />
       </div>
@@ -445,7 +446,7 @@
           title={$currentPath ? '上传文件' : '请先进入一个挂载目录'}
         >
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-          上传
+          <span class="btn-text">上传</span>
         </button>
         <button
           class="btn btn-ghost btn-sm"
@@ -453,7 +454,7 @@
           title="用中文描述找图片"
         >
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v3"/><path d="M12 18v3"/><path d="M3 12h3"/><path d="M18 12h3"/><circle cx="12" cy="12" r="4"/></svg>
-          智能检索
+          <span class="btn-text">智能检索</span>
         </button>
         <button
           class="btn btn-ghost btn-sm"
@@ -461,17 +462,19 @@
           title="扫描并清理内容重复的文件"
         >
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-          重复文件
+          <span class="btn-text">重复文件</span>
         </button>
         <button class="btn btn-ghost btn-sm" on:click={() => $showSettings = true}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          存储
+          <span class="btn-text">存储</span>
         </button>
-        <button class="btn btn-ghost btn-sm" on:click={handleLogout}>退出</button>
+        <button class="btn btn-ghost btn-sm" on:click={handleLogout}><span class="btn-text">退出</span></button>
+      </div>
       </div>
     </header>
 
     <div class="toolbar">
+      <div class="toolbar-inner">
       <div class="toolbar-left">
         <button class="btn btn-ghost btn-sm" on:click={goBack} disabled={historyIdx <= 0} title="返回上一页">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
@@ -497,28 +500,7 @@
           </button>
         </div>
       </div>
-    </div>
-
-    <div class="sort-bar">
-      <label class="select-all" title="全选 / 取消全选">
-        <input
-          type="checkbox"
-          checked={allSelected}
-          use:indeterminate={partlySelected}
-          on:change={handleSelectAll}
-          disabled={$files.length === 0}
-        />
-      </label>
-      <button class="sort-btn" class:active={$sortBy === 'name'} on:click={() => handleSort('name')}>
-        名称 {$sortBy === 'name' ? ($sortDesc ? '↑' : '↓') : ''}
-      </button>
-      <button class="sort-btn" class:active={$sortBy === 'size'} on:click={() => handleSort('size')}>
-        大小 {$sortBy === 'size' ? ($sortDesc ? '↑' : '↓') : ''}
-      </button>
-      <button class="sort-btn" class:active={$sortBy === 'time'} on:click={() => handleSort('time')}>
-        修改时间 {$sortBy === 'time' ? ($sortDesc ? '↑' : '↓') : ''}
-      </button>
-      <span class="file-count">{$totalFiles} 个项目</span>
+      </div>
     </div>
 
     {#if $selectedFiles.size > 0}
@@ -533,6 +515,30 @@
     {/if}
 
     <main class="content" on:scroll={handleContentScroll}>
+      <div class="sort-bar">
+        <div class="sort-inner">
+          <label class="select-all" title="全选 / 取消全选">
+            <input
+              type="checkbox"
+              checked={allSelected}
+              use:indeterminate={partlySelected}
+              on:change={handleSelectAll}
+              disabled={$files.length === 0}
+            />
+          </label>
+          <button class="sort-btn sort-name" class:active={$sortBy === 'name'} on:click={() => handleSort('name')}>
+            名称 {$sortBy === 'name' ? ($sortDesc ? '↑' : '↓') : ''}
+          </button>
+          <button class="sort-btn sort-size" class:active={$sortBy === 'size'} on:click={() => handleSort('size')}>
+            大小 {$sortBy === 'size' ? ($sortDesc ? '↑' : '↓') : ''}
+          </button>
+          <button class="sort-btn sort-time" class:active={$sortBy === 'time'} on:click={() => handleSort('time')}>
+            修改时间 {$sortBy === 'time' ? ($sortDesc ? '↑' : '↓') : ''}
+          </button>
+          <span class="file-count">{$totalFiles} 个项目</span>
+        </div>
+      </div>
+
       {#if $isLoading}
         <div class="loading"><div class="spinner"></div></div>
       {:else if searchActive && $searchQuery}
@@ -661,14 +667,21 @@
   }
 
   .header {
-    display: flex;
-    align-items: center;
-    padding: 0 16px;
-    height: var(--header-h);
     background: var(--surface);
     border-bottom: 1px solid var(--border);
-    gap: 16px;
     flex-shrink: 0;
+    height: var(--header-h);
+  }
+
+  .header-inner {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    width: 100%;
+    max-width: var(--page-max);
+    height: 100%;
+    margin: 0 auto;
+    padding: 0 var(--page-pad);
   }
 
   .logo-img {
@@ -683,6 +696,7 @@
 
   .header-center {
     flex: 1;
+    min-width: 0;
     max-width: 400px;
   }
 
@@ -719,14 +733,20 @@
   }
 
   .toolbar {
-    display: flex;
-    align-items: center;
-    padding: 8px 16px;
     background: var(--surface);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
+  }
+
+  .toolbar-inner {
+    display: flex;
+    align-items: center;
+    padding: 8px var(--page-pad);
     gap: 8px;
     flex-wrap: wrap;
+    width: 100%;
+    max-width: var(--page-max);
+    margin: 0 auto;
   }
   .toolbar-left {
     display: flex;
@@ -757,18 +777,28 @@
   }
 
   .sort-bar {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 4px 16px;
+    position: sticky;
+    top: 0;
+    z-index: 5;
     background: var(--surface2);
     border-bottom: 1px solid var(--border);
     font-size: 0.8rem;
     flex-shrink: 0;
   }
 
+  .sort-inner {
+    display: grid;
+    grid-template-columns: var(--list-cols);
+    column-gap: var(--col-gap);
+    align-items: center;
+    width: 100%;
+    max-width: var(--page-max);
+    margin: 0 auto;
+    padding: 4px var(--page-pad);
+  }
+
   .sort-btn {
-    padding: 4px 10px;
+    padding: 4px 6px;
     border-radius: 4px;
     color: var(--text2);
     font-size: 0.8rem;
@@ -776,14 +806,20 @@
     background: none;
     border: none;
     transition: all 0.1s;
+    justify-self: start;
   }
   .sort-btn:hover { color: var(--text); background: rgba(0,0,0,0.05); }
   .sort-btn.active { color: var(--primary); font-weight: 600; }
+  /* 与数据行共用同一组列宽：名称左对齐、大小右对齐、时间左对齐。 */
+  .sort-name { grid-column: 3; padding-left: 0; }
+  .sort-size { grid-column: 4; justify-self: end; padding-right: 0; }
+  .sort-time { grid-column: 5; padding-left: 0; }
 
   .select-all {
     display: flex;
     align-items: center;
-    padding: 0 4px;
+    grid-column: 1;
+    padding: 0;
   }
   .select-all input {
     width: 15px;
@@ -794,9 +830,11 @@
   .select-all input:disabled { cursor: default; opacity: 0.4; }
 
   .file-count {
-    margin-left: auto;
+    grid-column: 6;
+    justify-self: end;
     color: var(--text2);
-    font-size: 0.8rem;
+    font-size: 0.75rem;
+    white-space: nowrap;
   }
 
   .content {
@@ -816,6 +854,8 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    max-width: var(--page-max);
+    margin: 0 auto;
     padding: 16px 0 24px;
   }
 
@@ -824,29 +864,43 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 80px 20px;
+    max-width: var(--page-max);
+    margin: 0 auto;
+    padding: 80px var(--page-pad);
     gap: 16px;
     color: var(--text2);
   }
 
   .search-results {
-    padding: 8px;
+    width: 100%;
   }
   .search-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 12px;
+    width: 100%;
+    max-width: var(--page-max);
+    margin: 0 auto;
+    padding: 8px var(--page-pad);
     font-size: 0.9rem;
     color: var(--text2);
   }
 
+  @media (max-width: 768px) {
+    /* 与数据行一致：移动端隐藏「修改时间」列。 */
+    .sort-time { display: none; }
+  }
+
   @media (max-width: 640px) {
-    .header { padding: 0 12px; gap: 8px; }
+    .header-inner { gap: 8px; }
     .header-center { max-width: none; }
+    .header-right { gap: 4px; }
+    /* 窄屏只保留图标，避免顶部按钮溢出。 */
+    .header-right .btn-text { display: none; }
+    .header-right .btn { padding: 4px 8px; }
     .logo-img { height: 24px; width: 24px; }
-    .toolbar { padding: 6px 12px; }
-    .sort-bar { padding: 4px 8px; gap: 2px; }
-    .sort-btn { padding: 4px 6px; font-size: 0.75rem; }
+    .toolbar-inner { padding: 6px var(--page-pad); }
+    .sort-inner { padding: 4px var(--page-pad); }
+    .sort-btn { padding-top: 4px; padding-bottom: 4px; font-size: 0.75rem; }
   }
 </style>

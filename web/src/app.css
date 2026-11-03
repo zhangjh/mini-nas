@@ -21,6 +21,12 @@
   --shadow-lg: 0 4px 12px rgba(0,0,0,0.15);
   --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --header-h: 56px;
+
+  /* 页面内容最大宽度与两侧留白；列表列宽由表头和数据行共用，保证对齐。 */
+  --page-max: 1200px;
+  --page-pad: 32px;
+  --col-gap: 8px;
+  --list-cols: 32px 28px minmax(0, 1fr) 88px 150px 96px;
 }
 
 html {
@@ -166,4 +172,20 @@ input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(59,130,24
 @media (max-width: 640px) {
   .modal { padding: 16px; max-width: 100%; margin: 0 8px; }
   .notification { left: 16px; right: 16px; max-width: none; }
+}
+
+/* 列表栅格：移动端收窄留白并隐藏时间列（宽度置 0），列数保持 6 以免表头和数据行错位。 */
+@media (max-width: 768px) {
+  :root {
+    --page-pad: 12px;
+    --list-cols: 28px 28px minmax(0, 1fr) 64px 0px 92px;
+  }
+}
+
+@media (max-width: 480px) {
+  :root {
+    --page-pad: 10px;
+    --col-gap: 6px;
+    --list-cols: 22px 24px minmax(0, 1fr) 52px 0px 88px;
+  }
 }
