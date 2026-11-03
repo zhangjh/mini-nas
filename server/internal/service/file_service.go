@@ -681,53 +681,88 @@ func (s *FileService) Exists(virtualPath string) bool {
 	return err == nil && !info.IsDir()
 }
 
+// Search 按文件名做包含匹配。virtualPath 为空表示全局搜索：遍历所有挂载点，
+// 而不是从宿主根目录开始扫全盘；非空则只搜该挂载点内对应子目录。
 func (s *FileService) Search(q string, virtualPath string) []model.FileInfo {
-	mount, _, rel := s.mountSvc.ResolveMount(virtualPath)
-
-	var rootDir string
-	if mount != nil {
-		rootDir = s.mountPath(mount, rel)
-	} else {
-		rootDir = s.hostPath("/")
+	type searchRoot struct {
+		dir       string // 实际遍历的绝对路径
+		mountName string
+		base      string // 遍历起点相对挂载点根目录的路径
 	}
 
-	var results []model.FileInfo
-	filepath.Walk(rootDir, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
+	var roots []searchRoot
+	if virtualPath != "" {
+		mount, _, rel := s.mountSvc.ResolveMount(virtualPath)
+		if mount == nil {
 			return nil
 		}
-		// 就地回收站（去重清理时建在挂载点内的 .mini-nas-trash）不参与搜索：
-		// 里面全是用户已经决定清理的副本，搜出来只会让人以为没删干净。
-		if info.IsDir() && info.Name() == trashDirName {
-			return filepath.SkipDir
-		}
-		if !strings.Contains(strings.ToLower(info.Name()), strings.ToLower(q)) {
-			return nil
-		}
-
-		// Build virtual path: find which mount this file belongs to
+		roots = append(roots, searchRoot{
+			dir:       s.mountPath(mount, rel),
+			mountName: mount.Name,
+			base:      rel,
+		})
+	} else {
 		for _, m := range s.mountSvc.List() {
-			mPath := s.mountPath(&m, "")
-			relPath, err := filepath.Rel(mPath, p)
-			if err == nil && !strings.HasPrefix(relPath, "..") {
-				vp := filepath.Join(m.Name, relPath)
-				results = append(results, model.FileInfo{
-					Name:    info.Name(),
-					Path:    vp,
-					Size:    info.Size(),
-					IsDir:   info.IsDir(),
-					ModTime: info.ModTime().UnixMilli(),
-					Mode:    info.Mode(),
-				})
-				break
-			}
+			mount := m
+			roots = append(roots, searchRoot{
+				dir:       s.mountPath(&mount, ""),
+				mountName: mount.Name,
+			})
 		}
+	}
 
-		if len(results) >= 100 {
-			return filepath.SkipAll
+	// 全局搜索跨多个挂载点，结果上限放宽一些；目录内搜索保持原有限制。
+	limit := 100
+	if virtualPath == "" {
+		limit = 200
+	}
+
+	qLower := strings.ToLower(q)
+	seen := make(map[string]bool)
+	var results []model.FileInfo
+
+	for _, root := range roots {
+		filepath.Walk(root.dir, func(p string, info os.FileInfo, err error) error {
+			if err != nil {
+				return nil
+			}
+			// 就地回收站（去重清理时建在挂载点内的 .mini-nas-trash）不参与搜索：
+			// 里面全是用户已经决定清理的副本，搜出来只会让人以为没删干净。
+			if info.IsDir() && info.Name() == trashDirName {
+				return filepath.SkipDir
+			}
+			if !strings.Contains(strings.ToLower(info.Name()), qLower) {
+				return nil
+			}
+
+			relPath, err := filepath.Rel(root.dir, p)
+			if err != nil {
+				return nil
+			}
+			vp := filepath.Join(root.mountName, root.base, relPath)
+			// 挂载点嵌套时会遍历到重复文件，按虚拟路径去重。
+			if seen[vp] {
+				return nil
+			}
+			seen[vp] = true
+			results = append(results, model.FileInfo{
+				Name:    info.Name(),
+				Path:    vp,
+				Size:    info.Size(),
+				IsDir:   info.IsDir(),
+				ModTime: info.ModTime().UnixMilli(),
+				Mode:    info.Mode(),
+			})
+
+			if len(results) >= limit {
+				return filepath.SkipAll
+			}
+			return nil
+		})
+		if len(results) >= limit {
+			break
 		}
-		return nil
-	})
+	}
 
 	return results
 }

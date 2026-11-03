@@ -350,7 +350,8 @@
     clearTimeout(searchTimer)
     searchTimer = setTimeout(async () => {
       try {
-        const results = await searchFiles(q, $currentPath)
+        // 全局搜索：不传当前路径，服务端遍历所有挂载点。
+        const results = await searchFiles(q)
         searchResults.set(results || [])
       } catch {
         searchResults.set([])
@@ -487,7 +488,7 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
           <input
             type="text"
-            placeholder="搜索文件..."
+            placeholder="搜索全部文件..."
             bind:value={$searchQuery}
             on:input={() => handleSearch($searchQuery)}
             on:blur={() => setTimeout(() => { if (!$searchQuery) searchActive = false }, 200)}
@@ -622,6 +623,9 @@
             on:move={e => openMove([e.detail])}
             on:rename={e => openRename(e.detail)}
           />
+          {#if $searchResults.length === 0}
+            <div class="empty-state"><p>没有找到匹配的文件</p></div>
+          {/if}
         </div>
       {:else if $files.length === 0}
         <div class="empty-state">
