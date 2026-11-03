@@ -11,8 +11,8 @@
   $: {
     if (file.is_dir) type = 'dir'
     else if (/\.(jpg|jpeg|png|gif|webp|bmp)$/i.test(file.name)) type = 'image'
-    else if (/\.(mp4|mkv|avi|mov|webm)$/i.test(file.name)) type = 'video'
-    else if (/\.(mp3|wav|flac|ogg|aac)$/i.test(file.name)) type = 'audio'
+    else if (/\.(mp4|m4v|mkv|avi|mov|webm)$/i.test(file.name)) type = 'video'
+    else if (/\.(mp3|wav|flac|ogg|aac|m4a)$/i.test(file.name)) type = 'audio'
     else if (/\.pdf$/i.test(file.name)) type = 'pdf'
     else if (/\.(txt|md|log|csv|json|xml|yaml|yml|go|py|js|ts|html|css|java|rs)$/i.test(file.name)) type = 'text'
     else type = 'unknown'
@@ -34,12 +34,34 @@
   let textContent = ''
   let loadingText = false
   let mediaError = false
+  let mediaLoading = false
+  let posterFailed = false
+
+  // 媒体地址只在 file 变化时重算，版本号用文件 mtime。
+  //
+  // 不能写成内联的 src={previewUrl(file.path)}：previewUrl 里带时间戳，任何
+  // 一次组件更新都会生成新 URL，浏览器视为另一个资源，已缓冲的字节全部作废。
+  // 对 1.3GB 的视频来说，关掉再打开等于从头 Range 一遍。
+  //
+  // 用 mtime 当版本号既不会误用旧缓存（文件改了 mtime 就变），又能复用没变过的。
+  // mod_time 来自文件列表，mtime 来自去重面板的成员信息。
+  $: mediaSrc = previewUrl(file.path, file.mod_time || file.mtime)
 
   // Reset error state when file changes (e.g. navigating between images).
-  $: file, mediaError = false
+  $: file, mediaError = false, posterFailed = false
 
   function handleMediaError() {
     mediaError = true
+  }
+
+  // 直接走 previewUrl 下载：同一源，download 属性生效，文件名用真实名。
+  // MKV/AVI 这类容器浏览器常常解不了码，给一条退路，别让用户对着
+  // 「视频加载失败」干瞪眼。
+  function downloadCurrent() {
+    const a = document.createElement('a')
+    a.href = previewUrl(file.path)
+    a.download = file.name
+    a.click()
   }
 
   onMount(() => {
@@ -91,13 +113,29 @@
         {#if mediaError}
           <div class="preview-error">图片加载失败</div>
         {:else}
-          <img src={previewUrl(file.path)} alt={file.name} class="preview-image" on:error={handleMediaError} />
+          <img src={mediaSrc} alt={file.name} class="preview-image" on:error={handleMediaError} />
         {/if}
       {:else if type === 'video'}
         {#if mediaError}
-          <div class="preview-error">视频加载失败</div>
+          <!-- 浏览器解不了码（HEVC Main10、MKV、AVI 常见）时不硬播，
+               直接展示服务端 ffmpeg 抽的封面，用户至少能看到画面判断内容。 -->
+          <div class="preview-fallback">
+            {#if !posterFailed}
+              <img class="fallback-poster" src={thumbUrl(file.path)} alt=""
+                on:error={() => (posterFailed = true)} />
+            {/if}
+            <p class="fallback-tip">浏览器无法解码该视频（HEVC / MKV 等格式不受支持），以上为服务端抽取的封面帧</p>
+            <button class="btn btn-primary" on:click={downloadCurrent}>下载后用本地播放器打开</button>
+          </div>
         {:else}
-          <video class="preview-video" src={previewUrl(file.path)} controls autoplay on:error={handleMediaError}></video>
+          <video class="preview-video" src={mediaSrc} controls autoplay preload="metadata"
+            on:waiting={() => (mediaLoading = true)}
+            on:playing={() => (mediaLoading = false)}
+            on:loadeddata={() => (mediaLoading = false)}
+            on:error={handleMediaError}></video>
+          {#if mediaLoading}
+            <div class="media-loading"><div class="spinner"></div></div>
+          {/if}
         {/if}
       {:else if type === 'audio'}
         <div class="audio-player">
@@ -107,7 +145,7 @@
             <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="1.5">
               <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
             </svg>
-            <audio src={previewUrl(file.path)} controls autoplay on:error={handleMediaError}></audio>
+            <audio src={mediaSrc} controls autoplay on:error={handleMediaError}></audio>
           {/if}
         </div>
       {:else if type === 'pdf'}
@@ -125,7 +163,7 @@
             <polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>
           </svg>
           <p>无法预览此文件格式</p>
-          <button class="btn btn-primary" on:click={() => { const a = document.createElement('a'); a.href = previewUrl(file.path); a.download = file.name; a.click() }}>下载文件</button>
+          <button class="btn btn-primary" on:click={downloadCurrent}>下载文件</button>
         </div>
       {/if}
       {#if canNavigate}
@@ -142,7 +180,9 @@
     position: fixed;
     inset: 0;
     background: rgba(0,0,0,0.6);
-    z-index: 100;
+    /* 全屏预览是叠在最上层的：它可能从去重面板（z-index 400）、语义检索
+       （400）这类本身已经很高的浮层里打开，层级必须高过它们。 */
+    z-index: 900;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -229,6 +269,41 @@
   .preview-video {
     width: 100%;
     max-height: 80vh;
+  }
+
+  /* 大文件在慢盘上起播要等一会儿，黑屏容易被当成打不开。 */
+  .media-loading {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.35);
+    pointer-events: none;
+  }
+
+  /* 解不了码时的降级视图：用服务端抽的封面替代播放器。 */
+  .preview-fallback {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    padding: 20px;
+    width: 100%;
+    background: var(--surface);
+  }
+  .fallback-poster {
+    max-width: 100%;
+    max-height: 56vh;
+    object-fit: contain;
+    border-radius: 6px;
+  }
+  .fallback-tip {
+    font-size: 0.85rem;
+    color: var(--text2);
+    text-align: center;
+    max-width: 520px;
+    margin: 0;
   }
 
   .audio-player {

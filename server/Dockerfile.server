@@ -1,23 +1,99 @@
-FROM golang:1.22-alpine AS builder
+# 语义检索需要 CGO（onnxruntime + libjpeg-turbo），alpine + CGO_ENABLED=0 无法承载，
+# 因此基底从 alpine 换成 Debian bookworm。
+#
+# 构建：docker compose build server
+# 推理运行库（onnxruntime + OpenVINO EP）从官方 wheel 取，不自编译、不进版本控制。
+#
+# 两处网络适配（目标机实测；换网络环境可用 --build-arg 覆盖）：
+# - 容器内 apt 会先试 IPv6，无 IPv6 路由时每个请求都要等连接超时。实测 apt update
+#   从 98 秒降到数秒，所以所有 apt-get 都带 -o Acquire::ForceIPv4=true。
+# - deb.debian.org 在国内慢，默认换 aliyun 镜像；要走官方源传
+#   --build-arg APT_MIRROR=deb.debian.org。
 
+# ---- 公共前置：Debian 系阶段共用的换源 ----
+FROM debian:bookworm-slim AS debian-base
+ARG APT_MIRROR=mirrors.aliyun.com
+RUN set -eux; \
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+      if [ -f "$f" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" "$f"; \
+      fi; \
+    done
+
+# ---- 运行库抽取 ----
+# 基底用 debian 而不是 python 镜像：这里只需要 wheel 里的 .so，wheel 本质是 zip，
+# 借 pip 只为省掉手写索引解析。固定 cp312 tag，与构建机解释器无关
+# （onnxruntime 的 C 库不分 cp 版本）。
+FROM debian-base AS ortlibs
+ARG ORT_VERSION=1.24.1
+ARG PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN apt-get -o Acquire::ForceIPv4=true update \
+ && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
+      python3-pip ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+# 只装 onnxruntime-openvino：与 onnxruntime 混装会把不同版本的
+# libonnxruntime.so 放进同一目录，运行时加载哪个取决于 LD_LIBRARY_PATH 顺序。
+RUN pip3 install --no-cache-dir --no-deps --only-binary=:all: \
+      --python-version 312 --break-system-packages --target /ortpkg \
+      -i ${PIP_INDEX} onnxruntime-openvino==${ORT_VERSION} \
+ && mkdir -p /opt/ort \
+ && cp -a /ortpkg/onnxruntime/capi/*.so* /opt/ort/ \
+ && ls -la /opt/ort
+
+# ---- 构建阶段 ----
+FROM golang:1.22-bookworm AS builder
 WORKDIR /build
-
 ENV GOPROXY=https://goproxy.cn,direct
-
+ARG APT_MIRROR=mirrors.aliyun.com
+# libjpeg62-turbo-dev 提供 jpeglib.h，供 internal/imgcodec 的 DCT 降采样路径使用。
+RUN set -eux; \
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+      if [ -f "$f" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" "$f"; \
+      fi; \
+    done; \
+    apt-get -o Acquire::ForceIPv4=true update; \
+    apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends libjpeg62-turbo-dev; \
+    rm -rf /var/lib/apt/lists/*
 COPY server/go.mod server/go.sum ./
 RUN go mod download
-
 COPY server/ .
+# -tags libjpeg 启用 libjpeg-turbo 解码；cgo 约束由 CGO_ENABLED=1 自动满足。
+RUN CGO_ENABLED=1 go build -tags libjpeg -ldflags="-s -w" -o mini-nas-server ./cmd/server
 
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o mini-nas-server ./cmd/server
+# ---- 运行阶段 ----
+FROM debian-base
+# ffmpeg 用于给视频抽封面帧。必须放在服务端：手机拍的 4K 素材普遍是
+# HEVC Main10，Chrome / Firefox 根本解不了码，前端 <video> 连首帧都出不来，
+# 去重面板只能看到一个播放按钮，没法判断两份副本是不是同一个片子。
+#
+# 只在用户真的打开预览时按需抽帧（见 ThumbnailService.generateVideo），
+# 不参与批量补齐——给整个媒体库的视频抽帧是几十分钟的事，没人愿意等。
+RUN apt-get -o Acquire::ForceIPv4=true update \
+ && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
+      ca-certificates tzdata libjpeg62-turbo ffmpeg \
+ && rm -rf /var/lib/apt/lists/*
 
-FROM alpine:3.19
+# iGPU 用户态驱动。OpenVINO 的 GPU 插件优先走 Level Zero，没有就走 OpenCL，
+# 所以只装 OpenCL ICD 即可（Debian 12 的 intel-opencl-icd 提供
+# /etc/OpenCL/vendors/intel.icd 与 intel-opencl/libigdrcl.so）。
+# 不要照抄 Ubuntu 的包名：libze-intel-gpu1 / intel-level-zero-gpu 在 Debian 12
+# 里不存在，apt 会一次性报「Unable to locate package」并把整条命令判失败。
+#
+# 装不上就退化为 CPU 推理（索引慢约 6 倍），但不让镜像构建失败——
+# /api/index/health 会暴露 device，运维能立刻看到降级。
+RUN apt-get -o Acquire::ForceIPv4=true update \
+ && ( apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
+        intel-opencl-icd \
+      || echo "WARN: iGPU 用户态驱动未安装，语义索引将使用 CPU" ) \
+ && rm -rf /var/lib/apt/lists/*
 
-RUN apk add --no-cache ca-certificates ffmpeg tzdata
-RUN adduser -D -h /data -s /sbin/nologin mini-nas
+COPY --from=ortlibs /opt/ort /opt/ort
+ENV LD_LIBRARY_PATH=/opt/ort
+
+RUN useradd --system --create-home --home-dir /data --shell /usr/sbin/nologin mini-nas
 
 WORKDIR /app
-
 COPY --from=builder /build/mini-nas-server .
 
 RUN mkdir -p /data /host && chown -R mini-nas:mini-nas /data /app && chmod 755 /host

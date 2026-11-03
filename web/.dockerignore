@@ -1,0 +1,10 @@
+# node_modules 由镜像内 npm install 生成，不需要进构建上下文。
+# 缺这一行时每次构建都要把 30MB/上万个文件从 NAS 走一遍 SSH 隧道传输，
+# 实测上下文传输会卡在 1kB/s 级别，构建直接卡死。
+node_modules
+dist
+
+# 本地编辑器与构建残留
+.vite
+*.log
+.DS_Store

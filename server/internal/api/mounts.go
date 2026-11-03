@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/zhangjh/mini-nas/server/internal/model"
@@ -41,7 +42,11 @@ func (h *MountHandler) Create(w http.ResponseWriter, r *http.Request) {
 
 	mount, err := h.mountSvc.Add(req.Name, req.Path)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, model.APIResponse{
+		status := http.StatusInternalServerError
+		if errors.Is(err, service.ErrInvalidMountName) {
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, model.APIResponse{
 			OK: false, Error: err.Error(),
 		})
 		return

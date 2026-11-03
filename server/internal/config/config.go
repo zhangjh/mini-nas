@@ -17,6 +17,7 @@ type Config struct {
 	JWTSecret string          `json:"jwt_secret"`
 	Dedup     DedupConfig     `json:"dedup"`
 	Thumbnail ThumbnailConfig `json:"thumbnail"`
+	AI        AIConfig        `json:"ai"`
 	HostRoot  string          `json:"-"` // 宿主机根目录在容器内的映射路径，通过环境变量 HOST_ROOT 设置
 }
 
@@ -26,10 +27,27 @@ type DedupConfig struct {
 	Enabled bool `json:"enabled"`
 	// SkipUploadDuplicate 上传命中已有内容时跳过写入（仅登记虚拟条目）。
 	SkipUploadDuplicate bool `json:"skip_upload_duplicate"`
-	// LargeFileThreshold 超过该大小先做部分哈希预筛。
+	// LargeFileThreshold 已废弃，保留只为兼容旧配置文件。
+	//
+	// 预筛阈值现在统一用 PartialHashBytes：只有「大于预筛窗口」的文件才值得
+	// 两段式哈希。原先按 50MB 判断，导致 3MB 的照片全部走全量哈希，
+	// 1.4 万张要读 40GB。
 	LargeFileThreshold int64 `json:"large_file_threshold"`
-	// PartialHashBytes 部分哈希读取字节数。
+	// PartialHashBytes 预筛窗口大小：只读文件前多少字节来缩小候选。
+	//
+	// 默认 8KB 而不是 64KB，是被 ntfs-3g 的 IOPS 逼出来的：/mnt/nas 是 NTFS
+	// 经 fuseblk 挂载，blksize=4096，读 64KB 要拆成 16 次 4KB 请求，整盘实测
+	// 约 100 IOPS。8KB 只需 2 次请求，速度差 8 倍。
+	//
+	// 调小只会让更多文件进阶段二（等距采样兜底），不会造成误判。
 	PartialHashBytes int64 `json:"partial_hash_bytes"`
+	// SamplePoints 去重扫描的抽样点数。0 取默认 16。
+	SamplePoints int `json:"sample_points"`
+	// SampleBytes 单个采样点读取的字节数。0 取默认 4096。
+	//
+	// 改动这两项会让已有抽样指纹失效，必须同时递增 service.SampleVersion，
+	// 否则新旧指纹会被当成同一空间比较，产生假重复。
+	SampleBytes int64 `json:"sample_bytes"`
 	// MaxScanFiles 单次扫描文件数上限。
 	MaxScanFiles int `json:"max_scan_files"`
 	// HashWorkers 扫描阶段并发哈希协程数。
@@ -49,6 +67,105 @@ type ThumbnailConfig struct {
 	BackfillWorkers int `json:"backfill_workers"`
 	// PruneOrphans 补齐任务结束时顺带清理不再对应源文件的缓存。
 	PruneOrphans bool `json:"prune_orphans"`
+}
+
+// AIConfig 控制语义检索与索引。
+type AIConfig struct {
+	// Enabled 为 false 时完全不加载模型，检索接口返回 503。
+	Enabled bool `json:"enabled"`
+	// ModelDir 是模型产物目录（含 meta.json / vocab.txt / 两个 onnx）。
+	// 留空表示 <data_dir>/models/<model_id>；相对路径先按工作目录、再按
+	// 数据目录解析，因此同一份配置在本地开发和容器里都能命中。
+	ModelDir string `json:"model_dir"`
+	// ModelID 是向量归属标识。换模型不删旧向量，靠它隔离，可平滑切换/回滚。
+	ModelID string `json:"model_id"`
+	// Device 支持 GPU / CPU。GPU 不可用时自动降级并打 WARN（慢 6 倍，必须可见）。
+	Device string `json:"device"`
+	// Precision 仅 GPU 生效，FP16 实测余弦 0.99999。
+	Precision string `json:"precision"`
+	// ORTLib 是 libonnxruntime.so 的绝对路径；为空时走系统动态库搜索路径。
+	ORTLib string `json:"ort_lib"`
+	// Threads 是会话内并行度。CPU 侧加线程反而更慢，默认 1。
+	Threads int `json:"threads"`
+	// BatchSize 是落库批量。
+	BatchSize int `json:"batch_size"`
+	// ThrottleMS 是每张图推理后的休眠，给 Web 请求让路。
+	ThrottleMS int `json:"throttle_ms"`
+	// PreferThumbnail 优先用缩略图索引（零信息损失，快 24 倍）。
+	PreferThumbnail bool `json:"prefer_thumbnail"`
+	// WritebackThumbnail 解原图的顺便回写缩略图缓存。
+	WritebackThumbnail bool `json:"writeback_thumbnail"`
+	// SelfTest 启动时用 golden.npz 对拍，失败则拒绝启用。
+	SelfTest bool `json:"selftest"`
+	// TextCacheSize 是查询向量 LRU 容量。
+	TextCacheSize int            `json:"text_cache_size"`
+	Search        AISearchConfig `json:"search"`
+	Extensions    []string       `json:"extensions"`
+	// AutoIndex 为 true 时，文件落盘后自动排一次增量索引。
+	AutoIndex bool `json:"auto_index"`
+	// AutoIndexDelay 是自动索引的静默窗口（秒）。同步大批文件时窗口内只触发一次。
+	AutoIndexDelay int `json:"auto_index_delay"`
+}
+
+// AISearchConfig 是检索默认值与分数阈值。
+//
+// 图文余弦与图图余弦分布完全不同：图图相似 0.85+ 才算同款，图文匹配的绝对值
+// 则集中得多，阈值必须分开配置。
+//
+// 图文阈值 0.38 来自真机实测（13,978 张照片库，CN-CLIP ViT-B/16 + OpenVINO GPU）：
+//
+//	真实命中（"海边日落"）      top-1 0.437  top-25 0.420
+//	库中不存在（"雪山顶上的企鹅"）top-1 0.379  top-25 0.353
+//	库中不存在（"航空母舰"）     top-1 0.402
+//
+// 注意这与早期设计里按 OpenAI CLIP 经验估的「0.20~0.35、无关 <0.10」相差很大，
+// 那个区间从未在本模型上实测过。0.18 会让完全不相关的查询也返回整页结果。
+// 排序是可靠的，绝对分数不可靠，所以阈值只能卡在负样本最高分之上。
+type AISearchConfig struct {
+	DefaultLimit  int     `json:"default_limit"`
+	TextMinScore  float64 `json:"text_min_score"`
+	ImageMinScore float64 `json:"image_min_score"`
+}
+
+// DefaultAIExtensions 是参与索引的图片扩展名。
+func DefaultAIExtensions() []string {
+	return []string{".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".heic", ".heif"}
+}
+
+func (a *AIConfig) applyDefaults() {
+	if a.ModelID == "" {
+		a.ModelID = "cn-clip-vit-b16"
+	}
+	if a.Device == "" {
+		a.Device = "GPU"
+	}
+	if a.Precision == "" {
+		a.Precision = "FP16"
+	}
+	if a.Threads <= 0 {
+		a.Threads = 1
+	}
+	if a.BatchSize <= 0 {
+		a.BatchSize = 64
+	}
+	if a.TextCacheSize <= 0 {
+		a.TextCacheSize = 256
+	}
+	if a.Search.DefaultLimit <= 0 {
+		a.Search.DefaultLimit = 50
+	}
+	if a.Search.TextMinScore <= 0 {
+		a.Search.TextMinScore = 0.38
+	}
+	if a.Search.ImageMinScore <= 0 {
+		a.Search.ImageMinScore = 0.75
+	}
+	if len(a.Extensions) == 0 {
+		a.Extensions = DefaultAIExtensions()
+	}
+	if a.AutoIndexDelay <= 0 {
+		a.AutoIndexDelay = 30
+	}
 }
 
 func (c *Config) ThumbCacheDir() string {
@@ -84,6 +201,28 @@ func Load(path string) (*Config, error) {
 			BackfillWorkers: 4,
 			PruneOrphans:    true,
 		},
+		// 语义检索默认开启：模型缺失时会在启动阶段降级为 503 并打日志，
+		// 而不是让整个服务起不来。
+		AI: AIConfig{
+			Enabled:            true,
+			ModelID:            "cn-clip-vit-b16",
+			Device:             "GPU",
+			Precision:          "FP16",
+			Threads:            1,
+			BatchSize:          64,
+			PreferThumbnail:    true,
+			WritebackThumbnail: true,
+			SelfTest:           true,
+			TextCacheSize:      256,
+			AutoIndex:          true,
+			AutoIndexDelay:     30,
+			Search: AISearchConfig{
+				DefaultLimit:  50,
+				TextMinScore:  0.38,
+				ImageMinScore: 0.75,
+			},
+			Extensions: DefaultAIExtensions(),
+		},
 	}
 
 	if data, err := os.ReadFile(path); err == nil {
@@ -101,10 +240,11 @@ func Load(path string) (*Config, error) {
 	}
 
 	cfg.Dedup.applyDefaults()
+	cfg.AI.applyDefaults()
 
 	cfg.HostRoot = os.Getenv("HOST_ROOT")
 
-	cfg.ensureDirs()
+	cfg.EnsureDirs()
 	return cfg, nil
 }
 
@@ -117,13 +257,19 @@ func (d *DedupConfig) applyDefaults() {
 		d.LargeFileThreshold = 50 * 1024 * 1024
 	}
 	if d.PartialHashBytes <= 0 {
-		d.PartialHashBytes = 64 * 1024
+		d.PartialHashBytes = 8 * 1024
+	}
+	if d.SamplePoints <= 0 {
+		d.SamplePoints = 16
+	}
+	if d.SampleBytes <= 0 {
+		d.SampleBytes = 4 * 1024
 	}
 	if d.MaxScanFiles <= 0 {
 		d.MaxScanFiles = 500000
 	}
 	if d.HashWorkers <= 0 {
-		d.HashWorkers = 4
+		d.HashWorkers = 8
 	}
 }
 
@@ -135,7 +281,7 @@ func (c *Config) Save(path string) error {
 	return os.WriteFile(path, data, 0644)
 }
 
-func (c *Config) ensureDirs() {
+func (c *Config) EnsureDirs() {
 	dirs := []string{c.DataDir, c.UploadDir, c.ThumbCacheDir(), c.DBPath(), c.TrashDir()}
 	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0755); err != nil {

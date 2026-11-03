@@ -170,9 +170,10 @@ make build-server
 | `/api/thumb` | GET | 缩略图 |
 | `/api/mkdir` | POST | 创建目录 |
 | `/api/file/rename` | PUT | 文件重命名 |
-| `/api/file/move` | POST | 文件移动 |
-| `/api/file/copy` | POST | 文件复制 |
-| `/api/file/delete` | DELETE | 文件删除 |
+| `/api/file/move` | POST | 文件移动（支持批量，可指定同名冲突策略） |
+| `/api/file/copy` | POST | 文件复制（支持批量） |
+| `/api/file/batch-delete` | POST | 批量删除 |
+| `/api/file` | DELETE | 文件删除 |
 
 ### 系统接口（需认证）
 

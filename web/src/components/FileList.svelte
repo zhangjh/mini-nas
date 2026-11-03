@@ -106,7 +106,8 @@
     {/if}
     <button on:click={() => { dispatch('download', contextMenu.item.path); contextMenu = null }}>下载</button>
     <button on:click={() => { dispatch('rename', contextMenu.item.path); contextMenu = null }}>重命名</button>
-    <button class="danger" on:click={() => { if (confirm('确认删除?')) { dispatch('delete', contextMenu.item.path); } contextMenu = null }}>删除</button>
+    <button on:click={() => { dispatch('move', contextMenu.item); contextMenu = null }}>移动到…</button>
+    <button class="danger" on:click={() => { dispatch('delete', contextMenu.item.path); contextMenu = null }}>删除</button>
   </div>
   <div class="context-overlay" on:click={() => contextMenu = null} />
 {/if}

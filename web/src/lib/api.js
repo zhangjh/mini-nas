@@ -156,8 +156,16 @@ export function downloadFile(path) {
   }
 }
 
-export function previewUrl(path) {
-  const params = new URLSearchParams({ path, t: Date.now(), token: getToken() || '' })
+// previewUrl 生成预览地址。
+//
+// version 决定缓存能否复用：传文件 mtime 时，内容没变 URL 就不变，浏览器可以
+// 接着用已缓冲的字节；不传则退化为当前时间戳，等于每次都是全新资源。
+//
+// 视频尤其在意这一点——1.3GB 的片子如果每次打开都换 URL，浏览器会把缓冲
+// 全丢掉从头 Range 一遍，关掉再开等于重下。
+export function previewUrl(path, version) {
+  const params = new URLSearchParams({ path, token: getToken() || '' })
+  params.set('t', version || Date.now())
   return `${BASE}/files/preview?${params}`
 }
 
@@ -178,15 +186,24 @@ export function deleteFile(path) {
   })
 }
 
+// 批量删除，返回逐项结果 { deleted, skipped, failed, items: [{ source, status, reason }] }。
+export function deleteFiles(paths) {
+  return request('POST', '/file/batch-delete', {
+    body: JSON.stringify({ paths })
+  })
+}
+
 export function renameFile(path, newName) {
   return request('PUT', '/file/rename', {
     body: JSON.stringify({ path, new_name: newName })
   })
 }
 
-export function moveFiles(paths, dest) {
+// conflict: 'rename' | 'skip' | 'overwrite'，目标已存在同名项时的处理策略。
+// 返回逐项结果 { moved, skipped, failed, items: [{ source, dest, status, reason }] }。
+export function moveFiles(paths, dest, conflict = 'rename') {
   return request('POST', '/file/move', {
-    body: JSON.stringify({ paths, dest })
+    body: JSON.stringify({ paths, dest, conflict })
   })
 }
 
@@ -222,4 +239,95 @@ export function deleteMount(name) {
 
 export function listSystemDirs(path) {
   return request('GET', `/system/dirs?path=${encodeURIComponent(path || '/')}`)
+}
+
+// ---- 语义检索 ----
+
+export function semanticSearch(query, limit = 60, minScore = 0) {
+  return request('POST', '/search/semantic', {
+    body: JSON.stringify({ query, limit, min_score: minScore })
+  })
+}
+
+export function similarSearch(path, limit = 60, minScore = 0) {
+  return request('POST', '/search/similar', {
+    body: JSON.stringify({ path, limit, min_score: minScore })
+  })
+}
+
+export function indexStatus() {
+  return request('GET', '/index/status')
+}
+
+export function indexHealth() {
+  return request('GET', '/index/health')
+}
+
+export function startIndex(full = false, mounts = []) {
+  return request('POST', '/index/scan', {
+    body: JSON.stringify({ full, mounts })
+  })
+}
+
+export function cancelIndex(jobId) {
+  return request('POST', '/index/cancel', {
+    body: JSON.stringify({ job_id: jobId })
+  })
+}
+
+export function indexJob(jobId) {
+  return request('GET', `/index/job?job_id=${encodeURIComponent(jobId)}`)
+}
+
+// ---- 重复文件 ----
+
+export function startDedupScan(paths = []) {
+  return request('POST', '/dedup/scan', {
+    body: JSON.stringify({ paths })
+  })
+}
+
+export function dedupStatus(jobId) {
+  return request('GET', `/dedup/status?job_id=${encodeURIComponent(jobId)}`)
+}
+
+export function cancelDedupScan(jobId) {
+  return request('POST', `/dedup/cancel?job_id=${encodeURIComponent(jobId)}`)
+}
+
+export function dedupGroups(page = 1, pageSize = 20, minReclaim = 0) {
+  const params = new URLSearchParams({ page, page_size: pageSize, min_reclaim: minReclaim })
+  return request('GET', `/dedup/groups?${params}`)
+}
+
+export function dedupStats() {
+  return request('GET', '/dedup/stats')
+}
+
+export function resolveDedup(keep, remove, mode) {
+  return request('POST', '/dedup/resolve', {
+    body: JSON.stringify({ keep, remove, mode, confirm: true })
+  })
+}
+
+// ---- 回收站 ----
+
+export function listTrash() {
+  return request('GET', '/trash')
+}
+
+export function restoreTrash(ids) {
+  return request('POST', '/trash/restore', {
+    body: JSON.stringify({ ids })
+  })
+}
+
+export function purgeTrash(ids) {
+  return request('POST', '/trash/purge', {
+    body: JSON.stringify({ ids })
+  })
+}
+
+export function emptyTrash() {
+  return request('POST', '/trash/empty', { body: JSON.stringify({}) })
 }

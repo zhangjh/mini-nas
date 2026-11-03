@@ -283,6 +283,11 @@ func (s *ThumbJobService) collectSources() []string {
 				if p == root {
 					return nil
 				}
+				// 就地回收站里的副本不给做缩略图：它们等着被删，没必要
+				// 再花解码成本，缓存也会变成孤儿。
+				if d.Name() == trashDirName {
+					return fs.SkipDir
+				}
 				info, err := d.Info()
 				if err != nil {
 					return nil

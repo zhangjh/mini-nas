@@ -25,11 +25,20 @@ func normPath(p string) string {
 // ---- 内容指纹 ----
 
 // UpsertFileHash 写入或覆盖某个虚拟路径的内容指纹。
+//
+// 写的是**全量** MD5。文件大小或 mtime 变了说明内容可能已不同，此时顺带
+// 作废旧的抽样指纹，避免下次扫描复用一个过期的候选判据。
 func (d *DB) UpsertFileHash(h model.FileHash) error {
 	_, err := d.Exec(`
 		INSERT INTO file_hash (path, size, mtime, md5, computed_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(path) DO UPDATE SET
+			sample_hash = CASE
+				WHEN file_hash.size = excluded.size AND file_hash.mtime = excluded.mtime
+				THEN file_hash.sample_hash ELSE '' END,
+			sample_ver = CASE
+				WHEN file_hash.size = excluded.size AND file_hash.mtime = excluded.mtime
+				THEN file_hash.sample_ver ELSE 0 END,
 			size = excluded.size,
 			mtime = excluded.mtime,
 			md5 = excluded.md5,
@@ -56,6 +65,12 @@ func (d *DB) UpsertFileHashes(items []model.FileHash) error {
 		INSERT INTO file_hash (path, size, mtime, md5, computed_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(path) DO UPDATE SET
+			sample_hash = CASE
+				WHEN file_hash.size = excluded.size AND file_hash.mtime = excluded.mtime
+				THEN file_hash.sample_hash ELSE '' END,
+			sample_ver = CASE
+				WHEN file_hash.size = excluded.size AND file_hash.mtime = excluded.mtime
+				THEN file_hash.sample_ver ELSE 0 END,
 			size = excluded.size,
 			mtime = excluded.mtime,
 			md5 = excluded.md5,
@@ -73,12 +88,56 @@ func (d *DB) UpsertFileHashes(items []model.FileHash) error {
 	return tx.Commit()
 }
 
+// UpsertSampleHashes 批量写入抽样指纹（去重扫描阶段使用）。
+//
+// 只写 sample_hash / sample_ver，绝不触碰 md5。md5 列是全量指纹，由上传去重
+// 和清理前校验维护；被抽样结果覆盖会让上传去重拿全量哈希去匹配抽样哈希，
+// 命中率归零，去重功能静默失效。
+//
+// 文件大小或 mtime 变了，说明内容可能已经不同，旧的全量 md5 随之作废——此时
+// 主动清空，避免下次清理前校验复用到一个过期的全量指纹。
+func (d *DB) UpsertSampleHashes(items []model.FileHash) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.Prepare(`
+		INSERT INTO file_hash (path, size, mtime, md5, sample_hash, sample_ver, computed_at)
+		VALUES (?, ?, ?, '', ?, ?, ?)
+		ON CONFLICT(path) DO UPDATE SET
+			md5 = CASE
+				WHEN file_hash.size = excluded.size AND file_hash.mtime = excluded.mtime
+				THEN file_hash.md5 ELSE '' END,
+			size = excluded.size,
+			mtime = excluded.mtime,
+			sample_hash = excluded.sample_hash,
+			sample_ver = excluded.sample_ver,
+			computed_at = excluded.computed_at`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, h := range items {
+		if _, err := stmt.Exec(normPath(h.Path), h.Size, h.MTime, h.SampleHash, h.SampleVer, h.ComputedAt); err != nil {
+			return fmt.Errorf("upsert sample_hash %s: %w", h.Path, err)
+		}
+	}
+	return tx.Commit()
+}
+
 // GetFileHash 按虚拟路径读取指纹。
 func (d *DB) GetFileHash(path string) (*model.FileHash, error) {
 	var h model.FileHash
 	err := d.QueryRow(`
-		SELECT path, size, mtime, md5, computed_at FROM file_hash WHERE path = ?`, normPath(path)).
-		Scan(&h.Path, &h.Size, &h.MTime, &h.MD5, &h.ComputedAt)
+		SELECT path, size, mtime, md5, sample_hash, sample_ver, computed_at
+		FROM file_hash WHERE path = ?`, normPath(path)).
+		Scan(&h.Path, &h.Size, &h.MTime, &h.MD5, &h.SampleHash, &h.SampleVer, &h.ComputedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -86,6 +145,53 @@ func (d *DB) GetFileHash(path string) (*model.FileHash, error) {
 		return nil, fmt.Errorf("get file_hash: %w", err)
 	}
 	return &h, nil
+}
+
+// ListFileHashesByPaths 批量读取指定虚拟路径的指纹。
+//
+// 扫描开始前用它复用上一轮的结果：命中且 size/mtime 未变的文件不必重新读盘，
+// 第二次扫描的 IO 量因此趋近于零。
+//
+// 分批查询是必需的：SQLite 单条语句的绑定参数有上限（默认 32766），而扫描
+// 动辄上万个路径。批内走主键索引，400 条一批在本地库上是微秒级。
+func (d *DB) ListFileHashesByPaths(paths []string) (map[string]model.FileHash, error) {
+	out := make(map[string]model.FileHash, len(paths))
+	const batch = 400
+
+	for start := 0; start < len(paths); start += batch {
+		end := start + batch
+		if end > len(paths) {
+			end = len(paths)
+		}
+		chunk := paths[start:end]
+		args := make([]any, len(chunk))
+		for i, p := range chunk {
+			args[i] = normPath(p)
+		}
+
+		rows, err := d.Query(`
+			SELECT path, size, mtime, md5, sample_hash, sample_ver, computed_at FROM file_hash
+			WHERE path IN (`+placeholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("list file_hash by paths: %w", err)
+		}
+
+		for rows.Next() {
+			var h model.FileHash
+			if err := rows.Scan(&h.Path, &h.Size, &h.MTime, &h.MD5,
+				&h.SampleHash, &h.SampleVer, &h.ComputedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[h.Path] = h
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
 }
 
 // FindByMD5 查找内容相同的既有文件，返回其虚拟路径。
@@ -241,7 +347,7 @@ func (d *DB) ReplaceGroups(groups []model.DupGroup) error {
 	}
 	defer stmtGroup.Close()
 
-	stmtMember, err := tx.Prepare(`INSERT INTO dup_member (group_id, path) VALUES (?, ?)`)
+	stmtMember, err := tx.Prepare(`INSERT INTO dup_member (group_id, path, mtime) VALUES (?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -251,8 +357,18 @@ func (d *DB) ReplaceGroups(groups []model.DupGroup) error {
 		if _, err := stmtGroup.Exec(g.ID, g.MD5, g.Size, g.MemberCount, g.Reclaimable, g.CreatedAt); err != nil {
 			return fmt.Errorf("insert dup_group: %w", err)
 		}
+		// 以 MemberInfos 为准；只有它带 mtime，而默认保留项要靠 mtime 判断。
+		// Members 是兼容路径，仅在调用方没填 MemberInfos 时兜底。
+		if len(g.MemberInfos) > 0 {
+			for _, m := range g.MemberInfos {
+				if _, err := stmtMember.Exec(g.ID, normPath(m.Path), m.MTime); err != nil {
+					return fmt.Errorf("insert dup_member: %w", err)
+				}
+			}
+			continue
+		}
 		for _, m := range g.Members {
-			if _, err := stmtMember.Exec(g.ID, normPath(m)); err != nil {
+			if _, err := stmtMember.Exec(g.ID, normPath(m), 0); err != nil {
 				return fmt.Errorf("insert dup_member: %w", err)
 			}
 		}
@@ -309,14 +425,20 @@ func (d *DB) ListGroups(page, pageSize int, minReclaim int64) ([]model.DupGroup,
 			return nil, 0, err
 		}
 		for i := range groups {
-			groups[i].Members = members[groups[i].ID]
+			infos := members[groups[i].ID]
+			groups[i].MemberInfos = infos
+			paths := make([]string, len(infos))
+			for j, m := range infos {
+				paths[j] = m.Path
+			}
+			groups[i].Members = paths
 		}
 	}
 	return groups, total, nil
 }
 
-func (d *DB) groupMembers(ids []string) (map[string][]string, error) {
-	query := `SELECT group_id, path FROM dup_member WHERE group_id IN (` + placeholders(len(ids)) + `) ORDER BY path`
+func (d *DB) groupMembers(ids []string) (map[string][]model.DupMember, error) {
+	query := `SELECT group_id, path, mtime FROM dup_member WHERE group_id IN (` + placeholders(len(ids)) + `) ORDER BY path`
 	args := make([]any, len(ids))
 	for i, id := range ids {
 		args[i] = id
@@ -328,13 +450,16 @@ func (d *DB) groupMembers(ids []string) (map[string][]string, error) {
 	}
 	defer rows.Close()
 
-	out := make(map[string][]string, len(ids))
+	out := make(map[string][]model.DupMember, len(ids))
 	for rows.Next() {
-		var gid, path string
-		if err := rows.Scan(&gid, &path); err != nil {
+		var (
+			gid   string
+			m     model.DupMember
+		)
+		if err := rows.Scan(&gid, &m.Path, &m.MTime); err != nil {
 			return nil, err
 		}
-		out[gid] = append(out[gid], path)
+		out[gid] = append(out[gid], m)
 	}
 	return out, rows.Err()
 }

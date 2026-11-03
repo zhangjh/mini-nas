@@ -66,11 +66,21 @@ type APIResponse struct {
 // ---- 内容指纹与去重 ----
 
 // FileHash 记录某个虚拟路径文件的内容指纹。
+//
+// 两条链路写同一行，但语义不同，不能混用：
+//   - MD5 是**全量**指纹，由上传去重写入，可用于判定内容一致；
+//   - SampleHash 是**预筛**指纹（当前实现为前 64KB 的 MD5），由去重扫描
+//     写入，只用于快速缩小候选范围，不可当作内容一致的证据。
+//
+// 分开存是必须的：上传去重拿全量 MD5 去查表，若表里混着预筛指纹，命中率
+// 会变成零（哈希空间不同），去重功能静默失效。
 type FileHash struct {
 	Path       string `json:"path"`
 	Size       int64  `json:"size"`
 	MTime      int64  `json:"mtime"`
 	MD5        string `json:"md5"`
+	SampleHash string `json:"sample_hash"`
+	SampleVer  int64  `json:"sample_ver"`
 	ComputedAt int64  `json:"computed_at"`
 }
 
@@ -88,14 +98,63 @@ type DedupSkip struct {
 }
 
 // DupGroup 是一组内容完全相同（md5 与 size 均一致）的文件。
+// DupMember 是重复组里的一个成员。
+//
+// 带上 mtime 是为了让界面能按「保留时间最早的一份」给出默认值——同步工具
+// 产生的副本通常时间戳更晚，最早的那份一般就是原始文件。
+type DupMember struct {
+	Path  string `json:"path"`
+	MTime int64  `json:"mtime"`
+}
+
 type DupGroup struct {
-	ID          string   `json:"id"`
+	ID string `json:"id"`
+	// MD5 存的是扫描时算出的**预筛**指纹，只用于把文件归到同一组。
+	// 字段名沿用历史命名，不代表内容已做全量校验。同名直判的组里存的是
+	// "name:<文件名>"，同样只是分组依据，不是内容哈希。
 	MD5         string   `json:"md5"`
 	Size        int64    `json:"size"`
 	MemberCount int      `json:"member_count"`
 	Reclaimable int64    `json:"reclaimable"`
 	CreatedAt   int64    `json:"created_at"`
 	Members     []string `json:"members,omitempty"`
+	// MemberInfos 与 Members 一一对应，额外带修改时间。渲染与默认保留项
+	// 都以它为准；Members 保留给清理接口用（keep/remove 传的是路径）。
+	MemberInfos []DupMember `json:"member_infos,omitempty"`
+}
+
+// TrashItem 是回收站里的一个条目。
+//
+// 回收站按挂载点分散存放（见 service.trashDirName）：每个挂载点根目录下的
+// .mini-nas-trash/<时间戳>/<原虚拟路径>。ID 是绝对路径的 base64，服务端解码
+// 后会校验它确实落在某个已知回收站根之下，防止构造 ID 越界删文件。
+type TrashItem struct {
+	ID string `json:"id"`
+	// Virtual 是删除前的虚拟路径，恢复时按它还原位置。
+	Virtual string `json:"virtual"`
+	Size    int64  `json:"size"`
+	// DeletedAt 从时间戳目录名解析，毫秒。
+	DeletedAt int64 `json:"deleted_at"`
+	// Location 是条目所在回收站，展示用（挂载点名或「服务端数据目录」）。
+	Location string `json:"location"`
+}
+
+// TrashStats 是回收站汇总。
+type TrashStats struct {
+	Count     int   `json:"count"`
+	TotalSize int64 `json:"total_size"`
+}
+
+// TrashResult 是一次恢复或彻底删除的结果。
+type TrashResult struct {
+	Done   []string       `json:"done"`
+	Failed []TrashFailure `json:"failed,omitempty"`
+}
+
+type TrashFailure struct {
+	ID     string `json:"id"`
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 // JobState 表示后台任务的运行状态。
@@ -120,4 +179,53 @@ type Job struct {
 	Error      string   `json:"error"`
 	StartedAt  int64    `json:"started_at"`
 	FinishedAt int64    `json:"finished_at"`
+}
+
+// ---- 语义索引 ----
+
+// 媒体资产的索引状态。
+const (
+	IndexPending = "PENDING"
+	IndexDone    = "DONE"
+	IndexFailed  = "FAILED"
+	IndexSkipped = "SKIPPED"
+)
+
+// 索引来源：命中缩略图缓存，或直接解原图。
+const (
+	SourceThumb    = "thumb"
+	SourceOriginal = "original"
+)
+
+// MediaAsset 是参与语义索引的图片资产。
+//
+// Path 是虚拟路径（mount/rel），与 file_hash / dedup_skip 一致，不存宿主绝对路径。
+type MediaAsset struct {
+	ID            int64  `json:"id"`
+	Path          string `json:"path"`
+	Mime          string `json:"mime"`
+	Size          int64  `json:"size"`
+	Width         int    `json:"width"`
+	Height        int    `json:"height"`
+	MTime         int64  `json:"mtime"`
+	Bucket        string `json:"bucket"`
+	IndexState    string `json:"index_state"`
+	LastIndexedAt int64  `json:"last_indexed_at"`
+	// ChangeToken 是 "size:mtime"，与库中一致则跳过重算。
+	ChangeToken string `json:"change_token"`
+	// Source 记录这张图是从缩略图还是原图索引的，便于排查质量异常。
+	Source string `json:"source"`
+	// Error 记录失败原因，失败资产不会中断整个任务。
+	Error string `json:"error"`
+}
+
+// SearchHit 是一条检索结果。
+type SearchHit struct {
+	Path     string  `json:"path"`
+	Score    float64 `json:"score"`
+	ThumbURL string  `json:"thumb_url"`
+	Width    int     `json:"width,omitempty"`
+	Height   int     `json:"height,omitempty"`
+	Size     int64   `json:"size,omitempty"`
+	MTime    int64   `json:"mtime,omitempty"`
 }

@@ -1,19 +1,45 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
 	"image"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/disintegration/imaging"
 	"github.com/zhangjh/mini-nas/server/internal/imgcodec"
 )
+
+// videoExts 走 ffmpeg 抽帧的容器格式。
+//
+// 抽帧只能在服务端做：手机拍的 4K 素材普遍是 HEVC Main10，Chrome / Firefox
+// 根本解不了码，前端 <video> 连首帧都显示不出来。ffmpeg 不受这个限制，
+// 一份 HEVC 10bit 也能抽出正常的 JPEG。
+var videoExts = map[string]bool{
+	".mp4": true, ".m4v": true, ".mov": true, ".mkv": true, ".avi": true,
+	".webm": true, ".wmv": true, ".flv": true, ".ts": true, ".m2ts": true,
+	".mts": true, ".3gp": true, ".mpg": true, ".mpeg": true,
+}
+
+func isVideoPath(p string) bool {
+	return videoExts[strings.ToLower(filepath.Ext(p))]
+}
+
+// videoSem 限制同时运行的 ffmpeg 进程数。
+//
+// 去重面板一页可能有几十个视频成员，懒加载会同时触发几十次抽帧请求。
+// 不限流会把 CPU 打满，每个进程都变慢，反而更容易超时——4K 素材单帧解码
+// 本来就不轻。2 个并发足够把等待压住，又不至于互相拖累。
+var videoSem = make(chan struct{}, 2)
 
 // ThumbnailService 负责生成与缓存图片缩略图。
 //
@@ -80,6 +106,9 @@ func (s *ThumbnailService) fresh(srcPath, dst string) bool {
 
 // generate 解码源文件并写入缓存，返回缓存路径。
 func (s *ThumbnailService) generate(srcPath string) (string, error) {
+	if isVideoPath(srcPath) {
+		return s.generateVideo(srcPath)
+	}
 	if !imgcodec.Supports(srcPath) {
 		return "", nil
 	}
@@ -95,6 +124,83 @@ func (s *ThumbnailService) generate(srcPath string) (string, error) {
 		return "", err
 	}
 	return dst, nil
+}
+
+// generateVideo 用 ffmpeg 抽一帧作为视频封面。
+//
+// -ss 放在 -i 之前是「输入定位」：直接 seek 到目标时间附近的关键帧再解码，
+// 不必从头解整段。1.3GB 的 4K 素材也就几百毫秒，而不是几十秒。
+func (s *ThumbnailService) generateVideo(srcPath string) (string, error) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		// 没装 ffmpeg 就当作不支持：调用方返回 404，前端退回播放按钮，
+		// 不影响其他功能。
+		return "", nil
+	}
+
+	videoSem <- struct{}{}
+	defer func() { <-videoSem }()
+
+	dst := s.CachePath(srcPath)
+	tmp := dst + ".tmp"
+	defer os.Remove(tmp)
+
+	// 三档递进，从最快到最兼容：
+	//   skip_frame nokey 只解关键帧，4K HEVC 实测 6.4s → 1.6s（快 4 倍）；
+	//   但它依赖容器里有正常的关键帧索引，个别文件会解不出来；
+	//   最后再退回从头解一帧，代价是慢，但基本不会失败。
+	attempts := []struct {
+		seek string
+		skip bool
+	}{
+		{"1", true},  // 1 秒处，避开不少设备的开头黑场
+		{"1", false}, // 同上，完整解码兜底
+		{"0", false}, // 短片或索引损坏：从头来
+	}
+
+	var lastErr error
+	for _, a := range attempts {
+		if err := s.runFFmpeg(srcPath, tmp, a.seek, a.skip); err != nil {
+			lastErr = err
+			continue
+		}
+		// ffmpeg 偶尔会「成功」但写出 0 字节（seek 越界、容器索引损坏），
+		// 这种结果当成失败，否则缓存里会留一张打不开的空图。
+		if info, err := os.Stat(tmp); err != nil || info.Size() == 0 {
+			lastErr = fmt.Errorf("ffmpeg 输出为空 (seek=%s skip=%v)", a.seek, a.skip)
+			continue
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			return "", err
+		}
+		return dst, nil
+	}
+	return "", fmt.Errorf("抽帧失败 %s: %w", srcPath, lastErr)
+}
+
+func (s *ThumbnailService) runFFmpeg(srcPath, dst, seek string, skipNonKey bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	size := s.MaxSize
+	args := []string{"-nostdin", "-v", "error"}
+	if skipNonKey {
+		args = append(args, "-skip_frame", "nokey")
+	}
+	args = append(args,
+		"-ss", seek,
+		"-i", srcPath,
+		"-frames:v", "1",
+		"-vf", fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease", size, size),
+		"-q:v", "4",
+		"-f", "mjpeg", "-y", dst,
+	)
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 // fit 等比缩放到 MaxSize 见方的框内；已经足够小的图不放大。
@@ -277,4 +383,36 @@ func (s *ThumbnailService) Ensure(srcPath string) (string, error) {
 		return "", fmt.Errorf("empty path")
 	}
 	return s.generate(srcPath)
+}
+
+// Lookup 只在缓存已新鲜时返回路径，**不触发任何生成**。
+//
+// 索引流水线需要区分「直接用缩略图」与「解原图并回写」：若这里走 Get，
+// 缺缓存时 Get 会先解一次原图生成缩略图，索引侧再解一次缩略图，
+// 一张图要付两次解码成本。
+func (s *ThumbnailService) Lookup(srcPath string) (string, bool) {
+	if srcPath == "" {
+		return "", false
+	}
+	dst := s.CachePath(srcPath)
+	if s.fresh(srcPath, dst) {
+		return dst, true
+	}
+	return "", false
+}
+
+// WriteFrom 用已解码的图像直接写缓存，避免再次解码。
+//
+// 语义索引在缩略图缺失时会解码原图；同一张图再解一次只为生成缩略图
+// 是纯浪费（12MP 一次 17~400ms，取决于解码后端），所以索引侧把解好的
+// image.Image 交回来，由这里做缩放与编码。
+func (s *ThumbnailService) WriteFrom(img image.Image, srcPath string) (string, error) {
+	if img == nil || srcPath == "" {
+		return "", fmt.Errorf("empty image or path")
+	}
+	dst := s.CachePath(srcPath)
+	if err := s.writeJPEG(s.fit(img), dst); err != nil {
+		return "", err
+	}
+	return dst, nil
 }

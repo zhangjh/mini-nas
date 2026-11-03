@@ -27,7 +27,9 @@ import (
 func writeFileError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	switch {
-	case errors.Is(err, service.ErrMountNotFound):
+	case errors.Is(err, service.ErrMountNotFound),
+		errors.Is(err, service.ErrMountRootProtected),
+		errors.Is(err, service.ErrPathEscape):
 		status = http.StatusBadRequest
 	case errors.Is(err, os.ErrNotExist):
 		status = http.StatusNotFound
@@ -39,6 +41,8 @@ type FileHandler struct {
 	fileSvc  *service.FileService
 	thumbSvc *service.ThumbnailService
 	hashSvc  *service.HashService
+	// indexSvc 可为 nil（AI 未启用）：文件删除/改名时同步清理语义索引。
+	indexSvc *service.IndexService
 	dedupCfg config.DedupConfig
 	hostRoot string // 宿主机根目录在容器内的映射路径，为空则直接用原始路径
 }
@@ -47,6 +51,7 @@ func NewFileHandler(
 	fileSvc *service.FileService,
 	thumbSvc *service.ThumbnailService,
 	hashSvc *service.HashService,
+	indexSvc *service.IndexService,
 	dedupCfg config.DedupConfig,
 	hostRoot string,
 ) *FileHandler {
@@ -54,6 +59,7 @@ func NewFileHandler(
 		fileSvc:  fileSvc,
 		thumbSvc: thumbSvc,
 		hashSvc:  hashSvc,
+		indexSvc: indexSvc,
 		dedupCfg: dedupCfg,
 		hostRoot: hostRoot,
 	}
@@ -317,7 +323,42 @@ func (h *FileHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 	h.invalidateFingerprints(req.Path)
 	h.invalidateThumbs(req.Path)
+	h.invalidateAssetsUnder(req.Path)
 	writeJSON(w, http.StatusOK, model.APIResponse{OK: true})
+}
+
+// BatchDelete 批量删除文件/目录。
+//
+// 与单条删除的区别只有两点：一次解析多个路径，以及逐项返回结果——
+// 批量删除里某一条失败（权限、占用）不该让其余条目白等一轮网络往返。
+func (h *FileHandler) BatchDelete(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Paths []string `json:"paths"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, model.APIResponse{
+			OK: false, Error: "invalid request",
+		})
+		return
+	}
+	if len(req.Paths) == 0 {
+		writeJSON(w, http.StatusBadRequest, model.APIResponse{
+			OK: false, Error: "paths is empty",
+		})
+		return
+	}
+
+	report := h.fileSvc.DeleteMany(req.Paths)
+	for _, item := range report.Items {
+		if item.Status != service.StatusDeleted {
+			continue
+		}
+		h.invalidateFingerprints(item.Source)
+		h.invalidateThumbs(item.Source)
+		h.invalidateAssetsUnder(item.Source)
+	}
+
+	writeJSON(w, http.StatusOK, model.APIResponse{OK: true, Data: report})
 }
 
 // invalidateFingerprints 在路径发生删除/改名/移动后清除相关的内容指纹。
@@ -358,6 +399,25 @@ func (h *FileHandler) invalidateThumbs(virtualPaths ...string) {
 	}
 }
 
+// invalidateAssetsUnder 在删除后清理语义索引。
+//
+// 索引与文件系统没有事务：不清理的话，检索仍会命中已删除的文件，
+// 用户点开就是 404。目录删除时按前缀整棵清理。
+func (h *FileHandler) invalidateAssetsUnder(virtualPath string) {
+	if h.indexSvc == nil || virtualPath == "" {
+		return
+	}
+	h.indexSvc.ForgetUnder(virtualPath)
+}
+
+// renameAsset 让索引跟随改名/移动。
+func (h *FileHandler) renameAsset(oldPath, newPath string) {
+	if h.indexSvc == nil || oldPath == "" || newPath == "" {
+		return
+	}
+	h.indexSvc.RenamePath(oldPath, newPath)
+}
+
 func (h *FileHandler) Rename(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path    string `json:"path"`
@@ -377,13 +437,19 @@ func (h *FileHandler) Rename(w http.ResponseWriter, r *http.Request) {
 	}
 	h.invalidateFingerprints(req.Path)
 	h.invalidateThumbs(req.Path, newPath)
+	h.renameAsset(req.Path, newPath)
 	writeJSON(w, http.StatusOK, model.APIResponse{OK: true})
 }
 
+// Move 批量移动文件/目录到目标目录。
+//
+// 语义是「部分成功」：单项失败不影响同批其他条目，因此始终回 200 并返回
+// 逐项结果，由前端汇总展示。只有目标目录本身不可用才返回错误状态码。
 func (h *FileHandler) Move(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Paths []string `json:"paths"`
-		Dest  string   `json:"dest"`
+		Paths    []string `json:"paths"`
+		Dest     string   `json:"dest"`
+		Conflict string   `json:"conflict"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, model.APIResponse{
@@ -391,16 +457,31 @@ func (h *FileHandler) Move(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if err := h.fileSvc.Move(req.Paths, req.Dest); err != nil {
+	if len(req.Paths) == 0 {
+		writeJSON(w, http.StatusBadRequest, model.APIResponse{
+			OK: false, Error: "paths is empty",
+		})
+		return
+	}
+
+	report, err := h.fileSvc.Move(req.Paths, req.Dest, service.ConflictPolicy(req.Conflict))
+	if err != nil {
 		writeFileError(w, err)
 		return
 	}
-	for _, p := range req.Paths {
-		h.invalidateFingerprints(p)
-		// Move 的 dst 恒为 dest 目录下的同名文件
-		h.invalidateThumbs(p, filepath.Join(req.Dest, filepath.Base(p)))
+
+	// 只有真正搬走的条目需要跟着更新派生数据：指纹以路径为键，
+	// 缩略图/语义索引也要跟着新路径走。跳过和失败的条目原地未动，不用处理。
+	for _, item := range report.Items {
+		if item.Status != service.StatusMoved {
+			continue
+		}
+		h.invalidateFingerprints(item.Source)
+		h.invalidateThumbs(item.Source, item.Dest)
+		h.renameAsset(item.Source, item.Dest)
 	}
-	writeJSON(w, http.StatusOK, model.APIResponse{OK: true})
+
+	writeJSON(w, http.StatusOK, model.APIResponse{OK: true, Data: report})
 }
 
 func (h *FileHandler) Copy(w http.ResponseWriter, r *http.Request) {
