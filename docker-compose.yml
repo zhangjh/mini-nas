@@ -5,6 +5,10 @@ services:
     build:
       context: .
       dockerfile: server/Dockerfile.server
+      # GPU 执行后端由 compose overlay 覆盖（见 docker-compose.openvino.yml /
+      # docker-compose.cuda.yml）；默认值保证仅在 CPU 上也能启动。
+      args:
+        ORT_PACKAGE: ${ORT_PACKAGE:-onnxruntime-openvino}
     container_name: mini-nas-server
     ports:
       - "8080:8080"
@@ -14,19 +18,10 @@ services:
       - ./server/models:/data/models:ro
       - /:/host
     environment:
-      - TZ=Asia/Shanghai
-      - HOST_ROOT=/host
-      # onnxruntime + OpenVINO EP 运行库，由镜像构建阶段从 wheel 抽取。
-      - LD_LIBRARY_PATH=/opt/ort
-    # iGPU 直通：没有这两个配置，OpenVINO 只能跑 CPU（索引慢约 6 倍）。
-    devices:
-      - /dev/dri:/dev/dri
-    # /dev/dri/renderD128 属主是 root:render(660)，容器内进程必须带上这个 GID。
-    # 只能传数字：镜像里没有 render 组（Debian 默认不建），写组名会让容器
-    # 直接起不来（"Unable to find group render"）。
-    # 取值用 stat -c %g /dev/dri/renderD128 查，本机是 110。
-    group_add:
-      - "${RENDER_GID:-110}"
+      TZ: Asia/Shanghai
+      HOST_ROOT: /host
+      # 推理运行库路径由镜像 ENV 提供（含 CUDA 目录），这里不要覆盖，
+      # 否则 CUDA 镜像会丢失 /opt/cuda 相关路径。
     restart: unless-stopped
 
   web:

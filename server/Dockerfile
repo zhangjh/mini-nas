@@ -14,6 +14,11 @@
 # - deb.debian.org 在国内慢，默认换 aliyun 镜像；要走官方源传
 #   --build-arg APT_MIRROR=deb.debian.org。
 
+# GPU 执行后端（构建参数）：
+# - onnxruntime-openvino：Intel iGPU（默认）
+# - onnxruntime-gpu：NVIDIA GPU，需要 nvidia-container-toolkit
+ARG ORT_PACKAGE=onnxruntime-openvino
+
 # ---- 公共前置：Debian 系阶段共用的换源 ----
 FROM debian:bookworm-slim AS debian-base
 ARG APT_MIRROR=mirrors.aliyun.com
@@ -29,20 +34,39 @@ RUN set -eux; \
 # 借 pip 只为省掉手写索引解析。固定 cp312 tag，与构建机解释器无关
 # （onnxruntime 的 C 库不分 cp 版本）。
 FROM debian-base AS ortlibs
+ARG ORT_PACKAGE
 ARG ORT_VERSION=1.24.1
 ARG PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
 RUN apt-get -o Acquire::ForceIPv4=true update \
  && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
       python3-pip ca-certificates \
  && rm -rf /var/lib/apt/lists/*
-# 只装 onnxruntime-openvino：与 onnxruntime 混装会把不同版本的
-# libonnxruntime.so 放进同一目录，运行时加载哪个取决于 LD_LIBRARY_PATH 顺序。
+# 只装一个发行版：与另一个混装会把不同版本的 libonnxruntime.so 放进同一目录，
+# 运行时加载哪个取决于 LD_LIBRARY_PATH 顺序。
 RUN pip3 install --no-cache-dir --no-deps --only-binary=:all: \
       --python-version 312 --break-system-packages --target /ortpkg \
-      -i ${PIP_INDEX} onnxruntime-openvino==${ORT_VERSION} \
+      -i ${PIP_INDEX} ${ORT_PACKAGE}==${ORT_VERSION} \
  && mkdir -p /opt/ort \
  && cp -a /ortpkg/onnxruntime/capi/*.so* /opt/ort/ \
  && ls -la /opt/ort
+
+# ---- CUDA 运行库抽取（仅 onnxruntime-gpu 构建时生效） ----
+FROM debian-base AS cudalibs
+ARG ORT_PACKAGE
+ARG PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN mkdir -p /cuda; \
+    if [ "${ORT_PACKAGE}" = "onnxruntime-gpu" ]; then \
+      apt-get -o Acquire::ForceIPv4=true update \
+   && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
+        python3-pip ca-certificates \
+   && rm -rf /var/lib/apt/lists/*; \
+      pip3 install --no-cache-dir --only-binary=:all: \
+        --break-system-packages --target /cuda \
+        -i ${PIP_INDEX} \
+        nvidia-cuda-runtime-cu12 nvidia-cuda-nvrtc-cu12 \
+        nvidia-cublas-cu12 nvidia-cudnn-cu12 \
+        nvidia-cufft-cu12 nvidia-curand-cu12; \
+    fi
 
 # ---- 前端 ----
 FROM node:20-alpine AS web-builder
@@ -75,6 +99,7 @@ RUN CGO_ENABLED=1 go build -tags "withweb libjpeg" -ldflags="-s -w" -o mini-nas-
 
 # ---- 运行 ----
 FROM debian-base
+ARG ORT_PACKAGE
 # 原镜像装的 ffmpeg 在服务端代码里没有任何调用点，已移除（省 ~200MB）。
 RUN apt-get -o Acquire::ForceIPv4=true update \
  && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
@@ -87,16 +112,19 @@ RUN apt-get -o Acquire::ForceIPv4=true update \
 # 不要照抄 Ubuntu 的包名：libze-intel-gpu1 / intel-level-zero-gpu 在 Debian 12
 # 里不存在，apt 会一次性报「Unable to locate package」并把整条命令判失败。
 #
-# 装不上就退化为 CPU 推理（索引慢约 6 倍），但不让镜像构建失败——
-# /api/index/health 会暴露 device，运维能立刻看到降级。
-RUN apt-get -o Acquire::ForceIPv4=true update \
- && ( apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
-        intel-opencl-icd \
-      || echo "WARN: iGPU 用户态驱动未安装，语义索引将使用 CPU" ) \
- && rm -rf /var/lib/apt/lists/*
+# 只有 OpenVINO 镜像需要；装不上就退化为 CPU 推理（索引慢约 6 倍），
+# 但不让镜像构建失败——/api/index/health 会暴露 device。
+RUN if [ "${ORT_PACKAGE}" = "onnxruntime-openvino" ]; then \
+      apt-get -o Acquire::ForceIPv4=true update \
+   && ( apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
+          intel-opencl-icd \
+        || echo "WARN: iGPU 用户态驱动未安装，语义索引将使用 CPU" ) \
+   && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 COPY --from=ortlibs /opt/ort /opt/ort
-ENV LD_LIBRARY_PATH=/opt/ort
+COPY --from=cudalibs /cuda /opt/cuda
+ENV LD_LIBRARY_PATH=/opt/ort:/opt/cuda/nvidia/cuda_runtime/lib:/opt/cuda/nvidia/cuda_nvrtc/lib:/opt/cuda/nvidia/cublas/lib:/opt/cuda/nvidia/cudnn/lib:/opt/cuda/nvidia/cufft/lib:/opt/cuda/nvidia/curand/lib
 
 RUN useradd --system --create-home --home-dir /data --shell /usr/sbin/nologin mini-nas
 

@@ -2,13 +2,21 @@
 # 因此基底从 alpine 换成 Debian bookworm。
 #
 # 构建：docker compose build server
-# 推理运行库（onnxruntime + OpenVINO EP）从官方 wheel 取，不自编译、不进版本控制。
+# 推理运行库（onnxruntime + 执行后端）从官方 wheel 取，不自编译、不进版本控制。
+#
+# GPU 执行后端通过构建参数选择（见 docker-compose.*.yml）：
+# - onnxruntime-openvino：Intel iGPU（默认），需要 /dev/dri
+# - onnxruntime-gpu：NVIDIA GPU，需要 nvidia-container-toolkit；CUDA/cuDNN
+#   运行库从 nvidia-* pip wheel 抽取，避免依赖特定发行版的 CUDA 基础镜像
 #
 # 两处网络适配（目标机实测；换网络环境可用 --build-arg 覆盖）：
 # - 容器内 apt 会先试 IPv6，无 IPv6 路由时每个请求都要等连接超时。实测 apt update
 #   从 98 秒降到数秒，所以所有 apt-get 都带 -o Acquire::ForceIPv4=true。
 # - deb.debian.org 在国内慢，默认换 aliyun 镜像；要走官方源传
 #   --build-arg APT_MIRROR=deb.debian.org。
+
+# 全局 ARG：各阶段需要重新声明后才能使用。
+ARG ORT_PACKAGE=onnxruntime-openvino
 
 # ---- 公共前置：Debian 系阶段共用的换源 ----
 FROM debian:bookworm-slim AS debian-base
@@ -20,25 +28,47 @@ RUN set -eux; \
       fi; \
     done
 
-# ---- 运行库抽取 ----
+# ---- 推理运行库抽取 ----
 # 基底用 debian 而不是 python 镜像：这里只需要 wheel 里的 .so，wheel 本质是 zip，
 # 借 pip 只为省掉手写索引解析。固定 cp312 tag，与构建机解释器无关
 # （onnxruntime 的 C 库不分 cp 版本）。
 FROM debian-base AS ortlibs
+ARG ORT_PACKAGE
 ARG ORT_VERSION=1.24.1
 ARG PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
 RUN apt-get -o Acquire::ForceIPv4=true update \
  && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
       python3-pip ca-certificates \
  && rm -rf /var/lib/apt/lists/*
-# 只装 onnxruntime-openvino：与 onnxruntime 混装会把不同版本的
-# libonnxruntime.so 放进同一目录，运行时加载哪个取决于 LD_LIBRARY_PATH 顺序。
+# 只装一个发行版：与另一个混装会把不同版本的 libonnxruntime.so 放进同一目录，
+# 运行时加载哪个取决于 LD_LIBRARY_PATH 顺序。
 RUN pip3 install --no-cache-dir --no-deps --only-binary=:all: \
       --python-version 312 --break-system-packages --target /ortpkg \
-      -i ${PIP_INDEX} onnxruntime-openvino==${ORT_VERSION} \
+      -i ${PIP_INDEX} ${ORT_PACKAGE}==${ORT_VERSION} \
  && mkdir -p /opt/ort \
  && cp -a /ortpkg/onnxruntime/capi/*.so* /opt/ort/ \
  && ls -la /opt/ort
+
+# ---- CUDA 运行库抽取 ----
+# onnxruntime-gpu 的 wheel 不含 CUDA/cuDNN，需要从 NVIDIA 的 pip 包补齐。
+# 走 pip 而不是 nvidia/cuda 基础镜像：后者的 libjpeg/glibc 与 bookworm 构建出的
+# 二进制不一定对得上（Debian 的 libjpeg.so.62 在 Ubuntu 上就找不到）。
+FROM debian-base AS cudalibs
+ARG ORT_PACKAGE
+ARG PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN mkdir -p /cuda; \
+    if [ "${ORT_PACKAGE}" = "onnxruntime-gpu" ]; then \
+      apt-get -o Acquire::ForceIPv4=true update \
+   && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
+        python3-pip ca-certificates \
+   && rm -rf /var/lib/apt/lists/*; \
+      pip3 install --no-cache-dir --only-binary=:all: \
+        --break-system-packages --target /cuda \
+        -i ${PIP_INDEX} \
+        nvidia-cuda-runtime-cu12 nvidia-cuda-nvrtc-cu12 \
+        nvidia-cublas-cu12 nvidia-cudnn-cu12 \
+        nvidia-cufft-cu12 nvidia-curand-cu12; \
+    fi
 
 # ---- 构建阶段 ----
 FROM golang:1.22-bookworm AS builder
@@ -74,22 +104,31 @@ RUN apt-get -o Acquire::ForceIPv4=true update \
       ca-certificates tzdata libjpeg62-turbo ffmpeg \
  && rm -rf /var/lib/apt/lists/*
 
+# 运行时阶段需要重新声明全局 ARG 才能取值。
+ARG ORT_PACKAGE
+
 # iGPU 用户态驱动。OpenVINO 的 GPU 插件优先走 Level Zero，没有就走 OpenCL，
 # 所以只装 OpenCL ICD 即可（Debian 12 的 intel-opencl-icd 提供
 # /etc/OpenCL/vendors/intel.icd 与 intel-opencl/libigdrcl.so）。
 # 不要照抄 Ubuntu 的包名：libze-intel-gpu1 / intel-level-zero-gpu 在 Debian 12
 # 里不存在，apt 会一次性报「Unable to locate package」并把整条命令判失败。
 #
-# 装不上就退化为 CPU 推理（索引慢约 6 倍），但不让镜像构建失败——
+# 只有 OpenVINO 镜像需要；CUDA 镜像装它纯属浪费体积。
+# 装不上就退化为 CPU 推理，但不让镜像构建失败——
 # /api/index/health 会暴露 device，运维能立刻看到降级。
-RUN apt-get -o Acquire::ForceIPv4=true update \
- && ( apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
-        intel-opencl-icd \
-      || echo "WARN: iGPU 用户态驱动未安装，语义索引将使用 CPU" ) \
- && rm -rf /var/lib/apt/lists/*
+RUN if [ "${ORT_PACKAGE}" = "onnxruntime-openvino" ]; then \
+      apt-get -o Acquire::ForceIPv4=true update \
+   && ( apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
+          intel-opencl-icd \
+        || echo "WARN: iGPU 用户态驱动未安装，语义索引将使用 CPU" ) \
+   && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 COPY --from=ortlibs /opt/ort /opt/ort
-ENV LD_LIBRARY_PATH=/opt/ort
+# CUDA 镜像额外带上从 pip wheel 抽取的 CUDA/cuDNN 运行库；目录不存在时
+# 动态链接器会忽略对应路径，对 OpenVINO/CPU 镜像无副作用。
+COPY --from=cudalibs /cuda /opt/cuda
+ENV LD_LIBRARY_PATH=/opt/ort:/opt/cuda/nvidia/cuda_runtime/lib:/opt/cuda/nvidia/cuda_nvrtc/lib:/opt/cuda/nvidia/cublas/lib:/opt/cuda/nvidia/cudnn/lib:/opt/cuda/nvidia/cufft/lib:/opt/cuda/nvidia/curand/lib
 
 RUN useradd --system --create-home --home-dir /data --shell /usr/sbin/nologin mini-nas
 

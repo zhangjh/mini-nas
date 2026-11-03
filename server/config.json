@@ -23,6 +23,7 @@
     "model_dir": "./models/cn-clip-vit-b16",
     "model_id": "cn-clip-vit-b16",
     "device": "GPU",
+    "provider": "auto",
     "precision": "FP16",
     "ort_lib": "",
     "threads": 1,

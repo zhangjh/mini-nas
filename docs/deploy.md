@@ -261,12 +261,27 @@ curl http://localhost:8080/api/v1/health
 
 1. 模型产物放到 `./server/models/cn-clip-vit-b16/`（compose 会只读挂到 `/data/models`）。
    仓库不含 ONNX 权重，用 `scripts/setup_model.sh` 一键导出，或从已有部署复制。
-2. 宿主安装 iGPU 驱动并放行 `render` 组（容器内已装用户态驱动）：
+2. 选择 GPU 执行后端（`.env` 里的 `COMPOSE_FILE`，也可在命令行用 `-f` 指定）：
+
+   | 硬件 | compose 文件 | 构建的 onnxruntime | 额外要求 |
+   |------|--------------|--------------------|----------|
+   | Intel iGPU / CPU | `docker-compose.yml:docker-compose.openvino.yml`（默认） | `onnxruntime-openvino` | 宿主放行 `render` 组，`/dev/dri` 存在 |
+   | NVIDIA GPU | `docker-compose.yml:docker-compose.cuda.yml` | `onnxruntime-gpu` | NVIDIA 驱动 + nvidia-container-toolkit |
+   | 仅 CPU | `docker-compose.yml` | `onnxruntime-openvino`（不挂 GPU 设备） | 无 |
+
+   配置文件里的 `ai.provider` 对应 `auto`（默认，自动尝试镜像支持的后端）、
+   `openvino`、`cuda`、`cpu`。`auto` 时后端不匹配会打 WARN 并继续降级，
+   `/api/index/health` 的 `device` 字段显示最终生效结果。
+
+   **Intel iGPU**：宿主安装驱动并放行 `render` 组（容器内已装用户态驱动）：
    ```bash
    sudo apt-get install -y intel-opencl-icd libze-intel-gpu1
    sudo usermod -aG render $USER        # 重新登录后生效
    ls /dev/dri/                          # 应能看到 card1 与 renderD128
    ```
+   **NVIDIA GPU**：宿主装好驱动与 nvidia-container-toolkit，确认 `nvidia-smi` 可用，
+   然后执行 `docker compose -f docker-compose.yml -f docker-compose.cuda.yml up -d`
+   （首次构建会下载 CUDA/cuDNN 运行库，镜像增大约 1GB）。
 
 **启动后自检**
 
@@ -301,14 +316,23 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/jso
 `server/Dockerfile`（前端嵌入二进制）同样是 cgo 构建，运行时要补两处：
 
 ```bash
+# Intel iGPU（默认构建参数）
 docker run -d --name mininas -p 80:8080 \
   -v $(pwd)/data:/data \
   -v $(pwd)/server/models:/data/models:ro \
   --device /dev/dri:/dev/dri --group-add render \
   mininas/mininas:latest
+
+# NVIDIA GPU
+docker build -t mininas/mininas:latest \
+  --build-arg ORT_PACKAGE=onnxruntime-gpu -f server/Dockerfile .
+docker run -d --name mininas -p 80:8080 --gpus all \
+  -v $(pwd)/data:/data \
+  -v $(pwd)/server/models:/data/models:ro \
+  mininas/mininas:latest
 ```
 
-漏掉 `--device` 不会报错，只会静默降级到 CPU（`/api/index/health` 里的 `device`
+漏掉 GPU 直通不会报错，只会静默降级到 CPU（`/api/index/health` 里的 `device`
 会显示 `CPU`，索引慢约 6 倍）。漏掉模型挂载则语义检索整体返回 503，其余功能正常。
 
 ---

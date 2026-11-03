@@ -81,7 +81,11 @@ type AIConfig struct {
 	ModelID string `json:"model_id"`
 	// Device 支持 GPU / CPU。GPU 不可用时自动降级并打 WARN（慢 6 倍，必须可见）。
 	Device string `json:"device"`
-	// Precision 仅 GPU 生效，FP16 实测余弦 0.99999。
+	// Provider 选择 GPU 执行后端：auto / openvino / cuda / cpu。
+	// auto 会在运行时依次尝试当前镜像支持的后端，失败则降级到 CPU；
+	// openvino 面向 Intel iGPU/CPU，cuda 面向 NVIDIA GPU（镜像需按后端构建）。
+	Provider string `json:"provider"`
+	// Precision 仅 OpenVINO GPU 生效，FP16 实测余弦 0.99999。
 	Precision string `json:"precision"`
 	// ORTLib 是 libonnxruntime.so 的绝对路径；为空时走系统动态库搜索路径。
 	ORTLib string `json:"ort_lib"`
@@ -138,6 +142,9 @@ func (a *AIConfig) applyDefaults() {
 	}
 	if a.Device == "" {
 		a.Device = "GPU"
+	}
+	if a.Provider == "" {
+		a.Provider = "auto"
 	}
 	if a.Precision == "" {
 		a.Precision = "FP16"

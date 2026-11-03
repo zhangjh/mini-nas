@@ -1,0 +1,24 @@
+# NVIDIA GPU（CUDA）覆盖层：
+#   docker compose -f docker-compose.yml -f docker-compose.cuda.yml up -d
+#
+# 前置条件（宿主机）：
+#   1. 已安装 NVIDIA 驱动；
+#   2. 已安装 nvidia-container-toolkit 并配置 docker runtime；
+#   3. `nvidia-smi` 在宿主机可用。
+#
+# 首次构建会下载 CUDA/cuDNN 运行库（镜像增大约 1GB），之后复用缓存。
+services:
+  server:
+    build:
+      args:
+        ORT_PACKAGE: onnxruntime-gpu
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

@@ -74,6 +74,9 @@ docker compose up -d
 - 数据存储在项目目录下的 `./data` 文件夹
 - 默认端口：Web 前端 `80`，服务端 API `8080`
 - 如需停止服务：`docker compose down`
+- **GPU 加速（可选）**：`.env` 默认启用 Intel iGPU（OpenVINO）。NVIDIA 显卡用户把
+  `COMPOSE_FILE` 改为 `docker-compose.yml:docker-compose.cuda.yml`；纯 CPU 部署改为只保留
+  `docker-compose.yml`。详见 [docs/deploy.md](docs/deploy.md) 的「语义检索」章节。
 
 ---
 

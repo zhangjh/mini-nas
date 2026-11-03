@@ -13,11 +13,21 @@ import (
 	ort "github.com/yalue/onnxruntime_go"
 )
 
-// gpuRenderNode 是 iGPU 的渲染节点。
+// gpuRenderNode 是 Intel GPU 的渲染节点。
 //
 // OpenVINO EP 在 GPU 不可用时会**静默回退 CPU**（不报错，只是慢 6 倍），
 // 因此这里先看设备节点是否存在，避免把 CPU 执行误报成 GPU。
 const gpuRenderNode = "/dev/dri/renderD128"
+
+// nvidiaDeviceNode / nvidiaDriverVersion 用来判断容器里是否真的透传了 NVIDIA GPU。
+const (
+	nvidiaDeviceNode      = "/dev/nvidia0"
+	nvidiaDriverVersion   = "/proc/driver/nvidia/version"
+	providerAuto          = "auto"
+	providerOpenVINO      = "openvino"
+	providerCUDA          = "cuda"
+	providerCPU           = "cpu"
+)
 
 // onnxruntime 的环境初始化是进程级的，只能做一次。
 var (
@@ -30,7 +40,7 @@ var (
 // 选它而不是自己写 CGO 绑定的理由：
 //   - OrtApi 是一张函数指针表，手写绑定要精确对齐字段顺序，跨版本极易错位；
 //   - 该库用 dlopen 动态加载，构建期不需要 onnxruntime 头文件，镜像里只放 .so；
-//   - 一套运行时同时覆盖 GPU（OpenVINO EP）与 CPU（ORT 自带 MLAS 内核）。
+//   - 一套运行时同时覆盖 GPU（具体 EP 由镜像里编译的版本决定）与 CPU（ORT 自带 MLAS 内核）。
 type ortBackend struct {
 	meta   Meta
 	device string
@@ -74,29 +84,80 @@ func newBackend(cfg Config, meta Meta) (backend, error) {
 
 	b := &ortBackend{meta: meta, device: "CPU", name: "onnxruntime-cpu"}
 
-	if wantGPU && !gpuAvailable() {
-		log.Printf("WARN 未检测到 %s，语义索引降级到 CPU（约慢 6 倍）", gpuRenderNode)
-		wantGPU = false
+	// 执行后端由镜像里编进的 onnxruntime 版本决定：OpenVINO 版只有 OpenVINO EP，
+	// CUDA 版只有 CUDA EP。auto 会把候选后端都试一遍，不匹配的那个会直接报错，
+	// 因此同一份配置可以同时服务 Intel / NVIDIA 用户，始终能落到可用的后端。
+	providers := []string{providerCPU}
+	if wantGPU {
+		switch normalizeProvider(cfg.Provider) {
+		case providerOpenVINO:
+			providers = []string{providerOpenVINO, providerCPU}
+		case providerCUDA:
+			providers = []string{providerCUDA, providerCPU}
+		case providerCPU:
+			providers = []string{providerCPU}
+		default:
+			providers = []string{providerOpenVINO, providerCUDA, providerCPU}
+		}
 	}
 
-	// 先按目标设备建会话；GPU 建不起来再退回 CPU。
-	// 注意不能「先建 GPU 再改 options」——EP 一旦 append 就摘不掉，必须重建。
-	img, txt, err := openSessions(imgPath, txtPath, meta, wantGPU, precision, cfg.Threads)
-	if err != nil && wantGPU {
-		log.Printf("WARN GPU 会话创建失败，降级到 CPU: %v", err)
-		wantGPU = false
-		img, txt, err = openSessions(imgPath, txtPath, meta, false, precision, cfg.Threads)
+	var img *imgRunner
+	var txt *txtRunner
+	var used string
+	var err error
+	for _, p := range providers {
+		if p != providerCPU && !providerAvailable(p) {
+			log.Printf("WARN 未检测到 %s 所需的 GPU 设备，跳过该后端", p)
+			continue
+		}
+		img, txt, err = openSessions(imgPath, txtPath, meta, p, precision, cfg.Threads)
+		if err == nil {
+			used = p
+			break
+		}
+		log.Printf("WARN %s 会话创建失败，尝试下一个后端: %v", p, err)
 	}
-	if err != nil {
+	if img == nil {
 		return nil, fmt.Errorf("%w: 创建推理会话失败: %v", ErrUnavailable, err)
 	}
 
 	b.img, b.txt = img, txt
-	if wantGPU {
+	if used != providerCPU {
 		b.device = "GPU"
-		b.name = "onnxruntime-openvino"
+		b.name = "onnxruntime-" + used
 	}
 	return b, nil
+}
+
+// normalizeProvider 把配置值收敛到已知后端，未知值按 auto 处理。
+func normalizeProvider(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case providerOpenVINO:
+		return providerOpenVINO
+	case providerCUDA:
+		return providerCUDA
+	case providerCPU:
+		return providerCPU
+	default:
+		return providerAuto
+	}
+}
+
+func providerAvailable(p string) bool {
+	switch p {
+	case providerOpenVINO:
+		_, err := os.Stat(gpuRenderNode)
+		return err == nil
+	case providerCUDA:
+		if _, err := os.Stat(nvidiaDeviceNode); err == nil {
+			return true
+		}
+		// 某些驱动只暴露版本节点，兜底判断。
+		_, err := os.Stat(nvidiaDriverVersion)
+		return err == nil
+	default:
+		return true
+	}
 }
 
 func initORT(libPath string) {
@@ -138,17 +199,12 @@ func resolveORTLib(explicit string) string {
 	return ""
 }
 
-func gpuAvailable() bool {
-	_, err := os.Stat(gpuRenderNode)
-	return err == nil
-}
-
-func openSessions(imgPath, txtPath string, meta Meta, gpu bool, precision string, threads int) (*imgRunner, *txtRunner, error) {
-	img, err := openImageSession(imgPath, meta, gpu, precision, threads)
+func openSessions(imgPath, txtPath string, meta Meta, provider, precision string, threads int) (*imgRunner, *txtRunner, error) {
+	img, err := openImageSession(imgPath, meta, provider, precision, threads)
 	if err != nil {
 		return nil, nil, err
 	}
-	txt, err := openTextSession(txtPath, meta, gpu, precision, threads)
+	txt, err := openTextSession(txtPath, meta, provider, precision, threads)
 	if err != nil {
 		img.destroy()
 		return nil, nil, err
@@ -156,7 +212,7 @@ func openSessions(imgPath, txtPath string, meta Meta, gpu bool, precision string
 	return img, txt, nil
 }
 
-func newSessionOptions(gpu bool, precision string, threads int) (*ort.SessionOptions, error) {
+func newSessionOptions(provider, precision string, threads int) (*ort.SessionOptions, error) {
 	opts, err := ort.NewSessionOptions()
 	if err != nil {
 		return nil, err
@@ -166,23 +222,44 @@ func newSessionOptions(gpu bool, precision string, threads int) (*ort.SessionOpt
 		opts.Destroy()
 		return nil, err
 	}
-	if !gpu {
+
+	var epErr error
+	switch provider {
+	case providerCPU:
 		// 不 append 任何 EP：ORT 自带 MLAS 内核比 OpenVINO CPU 插件快 2.6 倍
 		// （N5105 无 AVX2/FMA）。
 		return opts, nil
-	}
-	err = opts.AppendExecutionProviderOpenVINO(map[string]string{
-		"device_type": "GPU",
-		"precision":   precision,
-	})
-	if err != nil {
+	case providerOpenVINO:
+		epErr = opts.AppendExecutionProviderOpenVINO(map[string]string{
+			"device_type": "GPU",
+			"precision":   precision,
+		})
+		if epErr != nil {
+			epErr = fmt.Errorf("挂载 OpenVINO EP 失败: %w", epErr)
+		}
+	case providerCUDA:
+		cudaOpts, err := ort.NewCUDAProviderOptions()
+		if err != nil {
+			opts.Destroy()
+			return nil, fmt.Errorf("创建 CUDA EP 选项失败: %w", err)
+		}
+		defer cudaOpts.Destroy()
+		epErr = opts.AppendExecutionProviderCUDA(cudaOpts)
+		if epErr != nil {
+			epErr = fmt.Errorf("挂载 CUDA EP 失败: %w", epErr)
+		}
+	default:
 		opts.Destroy()
-		return nil, fmt.Errorf("挂载 OpenVINO EP 失败: %w", err)
+		return nil, fmt.Errorf("未知执行后端 %q", provider)
+	}
+	if epErr != nil {
+		opts.Destroy()
+		return nil, epErr
 	}
 	return opts, nil
 }
 
-func openImageSession(path string, meta Meta, gpu bool, precision string, threads int) (*imgRunner, error) {
+func openImageSession(path string, meta Meta, provider, precision string, threads int) (*imgRunner, error) {
 	size := int64(meta.ImageSize)
 	in, err := ort.NewEmptyTensor[float32](ort.NewShape(1, 3, size, size))
 	if err != nil {
@@ -194,7 +271,7 @@ func openImageSession(path string, meta Meta, gpu bool, precision string, thread
 		return nil, fmt.Errorf("创建视觉输出张量: %w", err)
 	}
 
-	opts, err := newSessionOptions(gpu, precision, threads)
+	opts, err := newSessionOptions(provider, precision, threads)
 	if err != nil {
 		in.Destroy()
 		out.Destroy()
@@ -231,7 +308,7 @@ func openTextSession(path string, meta Meta, gpu bool, precision string, threads
 		return nil, fmt.Errorf("创建文本输出张量: %w", err)
 	}
 
-	opts, err := newSessionOptions(gpu, precision, threads)
+	opts, err := newSessionOptions(provider, precision, threads)
 	if err != nil {
 		ids.Destroy()
 		mask.Destroy()
