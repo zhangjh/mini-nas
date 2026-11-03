@@ -17,6 +17,7 @@
   import DedupPanel from './components/DedupPanel.svelte'
   import SelectionBar from './components/SelectionBar.svelte'
   import MoveDialog from './components/MoveDialog.svelte'
+  import PromptDialog from './components/PromptDialog.svelte'
 
   let authed = false
   let loading = true
@@ -30,6 +31,10 @@
   let showDedup = false
   // 移动对话框：moveTargets 为待移动条目，空数组表示未打开。
   let moveTargets = []
+  // 重命名/删除改用应用内弹窗，避免系统的 prompt/confirm。
+  let renameTarget = null
+  let renameValue = ''
+  let deleteRequest = null
 
   // 目录列表滚动分页：每次 200 条，接近底部时追加下一页。
   const PAGE_SIZE = 200
@@ -253,16 +258,20 @@
     }
   }
 
-  // 删除的确认集中在这里：列表行按钮、右键菜单、预览面板都会走到同一个入口，
-  // 避免各组件各写一套提示（有的写、有的漏写——行内垃圾桶按钮此前就是直删）。
-  async function handleDelete(path) {
+  // 删除的确认集中在这里：列表行按钮、右键菜单、预览面板都会走到同一个入口。
+  // 先记录待删路径并弹出应用内确认框，真正删除在 confirmDeleteRequest 里执行。
+  function handleDelete(path) {
     const item = [...$files, ...$searchResults].find(f => f.path === path)
     const name = path.split('/').pop()
-    const message = item?.is_dir
-      ? `确认删除目录「${name}」？其中的所有内容都会被一并删除，且不可恢复。`
-      : `确认删除「${name}」？此操作不可恢复。`
-    if (!confirm(message)) return
+    deleteRequest = {
+      paths: [path],
+      message: item?.is_dir
+        ? `确认删除目录「${name}」？其中的所有内容都会被一并删除，且不可恢复。`
+        : `确认删除「${name}」？此操作不可恢复。`
+    }
+  }
 
+  async function performDelete(path) {
     try {
       await deleteFile(path)
       notify('已删除', 'success')
@@ -272,6 +281,26 @@
     } catch (e) {
       notify(e.message, 'error')
     }
+  }
+
+  function openRename(path) {
+    renameTarget = path
+    renameValue = path.split('/').pop()
+  }
+
+  function confirmRename(newName) {
+    const path = renameTarget
+    renameTarget = null
+    if (!path || !newName) return
+    handleRename(path, newName)
+  }
+
+  function confirmDeleteRequest() {
+    const req = deleteRequest
+    deleteRequest = null
+    if (!req) return
+    if (req.paths.length === 1) performDelete(req.paths[0])
+    else performBatchDelete(req.paths)
   }
 
   async function handleRename(path, newName) {
@@ -375,14 +404,19 @@
     loadDir()
   }
 
-  // 批量删除走服务端单次请求，逐项结果汇总后一次性提示。
-  async function handleBatchDelete() {
+  // 批量删除：先弹应用内确认框，确认后走服务端单次请求，逐项结果汇总后一次性提示。
+  function handleBatchDelete() {
     const items = selectedItems()
     if (!items.length) return
-    if (!confirm(`确认删除选中的 ${items.length} 项？目录会连同内容一并删除，且不可恢复。`)) return
+    deleteRequest = {
+      paths: items.map(i => i.path),
+      message: `确认删除选中的 ${items.length} 项？目录会连同内容一并删除，且不可恢复。`
+    }
+  }
 
+  async function performBatchDelete(paths) {
     try {
-      const report = await deleteFiles(items.map(i => i.path))
+      const report = await deleteFiles(paths)
       const { deleted = 0, skipped = 0, failed = 0, items: results = [] } = report || {}
       if (failed > 0) {
         const first = results.find(i => i.status === 'failed')
@@ -555,7 +589,7 @@
             on:delete={e => handleDelete(e.detail)}
             on:similar={e => openSemantic(e.detail)}
             on:move={e => openMove([e.detail])}
-            on:rename={e => { const n = prompt('新名称:', e.detail.split('/').pop()); if (n) handleRename(e.detail, n) }}
+            on:rename={e => openRename(e.detail)}
           />
         </div>
       {:else if $files.length === 0}
@@ -577,7 +611,7 @@
           on:similar={e => openSemantic(e.detail)}
           on:select={e => handleSelect(e.detail)}
           on:move={e => openMove([e.detail])}
-          on:rename={e => { const n = prompt('新名称:', e.detail.split('/').pop()); if (n) handleRename(e.detail, n) }}
+          on:rename={e => openRename(e.detail)}
         />
       {:else}
         <FileList
@@ -587,7 +621,7 @@
           on:preview={e => handlePreview(e.detail)}
           on:download={e => downloadFile(e.detail)}
           on:delete={e => handleDelete(e.detail)}
-          on:rename={e => { const n = prompt('新名称:', e.detail.split('/').pop()); if (n) handleRename(e.detail, n) }}
+          on:rename={e => openRename(e.detail)}
           on:move={e => openMove([e.detail])}
           on:select={e => handleSelect(e.detail)}
           on:selectall={handleSelectAll}
@@ -642,6 +676,29 @@
       currentPath={$currentPath}
       on:close={() => moveTargets = []}
       on:moved={handleMoved}
+    />
+  {/if}
+
+  {#if renameTarget}
+    <PromptDialog
+      title="重命名"
+      value={renameValue}
+      placeholder="输入新名称"
+      confirmText="重命名"
+      withInput
+      on:confirm={e => confirmRename(e.detail)}
+      on:cancel={() => renameTarget = null}
+    />
+  {/if}
+
+  {#if deleteRequest}
+    <PromptDialog
+      title="删除确认"
+      message={deleteRequest.message}
+      confirmText="删除"
+      danger
+      on:confirm={confirmDeleteRequest}
+      on:cancel={() => deleteRequest = null}
     />
   {/if}
 {/if}
