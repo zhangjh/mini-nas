@@ -201,6 +201,11 @@
   }
 
   function handleNavigate(path) {
+    // 从搜索结果点击目录时，必须先退出搜索态：否则主区域仍命中
+    // `searchActive && $searchQuery` 分支，继续渲染搜索结果页，看起来像没反应。
+    searchQuery.set('')
+    searchResults.set([])
+    searchActive = false
     currentPath.set(path)
     loadDir(path)
     history = history.slice(0, historyIdx + 1)
