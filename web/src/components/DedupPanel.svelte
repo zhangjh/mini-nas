@@ -429,10 +429,11 @@
                 <label class="member" class:keep={keepOf[g.id] === m.path}>
                   <input type="radio" bind:group={keepOf[g.id]} value={m.path} />
                   {#if IMAGE_EXT.test(m.path)}
-                    <a class="thumb-link" href={previewUrl(m.path)} target="_blank" rel="noopener"
-                       on:click|stopPropagation title="点击查看大图">
-                      <img class="thumb" src={thumbUrl(m.path)} alt="" loading="lazy" />
-                    </a>
+                    <button type="button" class="thumb thumb-play"
+                      on:click|stopPropagation|preventDefault={() => openPreview(m.path, m.mtime)}
+                      title="点击查看大图">
+                      <img class="thumb-poster" src={thumbUrl(m.path)} alt="" loading="lazy" />
+                    </button>
                   {:else if VIDEO_EXT.test(m.path)}
                     <button type="button" class="thumb thumb-play"
                       on:click|stopPropagation|preventDefault={() => openPreview(m.path, m.mtime)}
@@ -667,7 +668,6 @@
   }
   .member:hover { background: var(--surface2); }
   .member.keep { background: rgba(34, 197, 94, 0.08); }
-  .thumb-link { display: flex; flex: 0 0 auto; }
   .thumb {
     width: 56px;
     height: 56px;
