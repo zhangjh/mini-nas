@@ -23,6 +23,9 @@
   let authed = false
   let loading = true
   let searchActive = false
+  let searching = false
+  // 全局搜索在途标记：连续输入时只采纳最后一次查询的结果。
+  let searchToken = 0
   let searchTimer
   let history = []
   let historyIdx = -1
@@ -204,6 +207,8 @@
     // 从搜索结果点击目录时，必须先退出搜索态：否则主区域仍命中
     // `searchActive && $searchQuery` 分支，继续渲染搜索结果页，看起来像没反应。
     searchQuery.set('')
+    searchToken++
+    searching = false
     searchResults.set([])
     searchActive = false
     currentPath.set(path)
@@ -340,6 +345,9 @@
 
   function handleSearch(q) {
     if (!q.trim()) {
+      clearTimeout(searchTimer)
+      searchToken++
+      searching = false
       searchActive = false
       searchResults.set([])
       return
@@ -348,13 +356,19 @@
     // 搜索结果视图不提供多选；不清空的话批量操作会指向当前不可见的条目。
     $selectedFiles = new Set()
     clearTimeout(searchTimer)
+    const token = ++searchToken
+    searching = true
     searchTimer = setTimeout(async () => {
       try {
         // 全局搜索：不传当前路径，服务端遍历所有挂载点。
         const results = await searchFiles(q)
+        if (token !== searchToken) return
         searchResults.set(results || [])
       } catch {
+        if (token !== searchToken) return
         searchResults.set([])
+      } finally {
+        if (token === searchToken) searching = false
       }
     }, 300)
   }
@@ -493,6 +507,9 @@
             on:input={() => handleSearch($searchQuery)}
             on:blur={() => setTimeout(() => { if (!$searchQuery) searchActive = false }, 200)}
           />
+          {#if searching}
+            <div class="spinner search-spinner" aria-label="搜索中"></div>
+          {/if}
         </div>
       </div>
       {/if}
@@ -610,8 +627,11 @@
       {:else if searchActive && $searchQuery}
         <div class="search-results">
           <div class="search-header">
-            搜索结果: "{$searchQuery}"
-            <button class="btn btn-ghost btn-sm" on:click={() => { searchQuery.set(''); searchActive = false; searchResults.set([]) }}>清除</button>
+            <span>
+              搜索结果: "{$searchQuery}"
+              {#if searching}<span class="searching-hint">搜索中…</span>{/if}
+            </span>
+            <button class="btn btn-ghost btn-sm" on:click={() => { clearTimeout(searchTimer); searchToken++; searching = false; searchQuery.set(''); searchActive = false; searchResults.set([]) }}>清除</button>
           </div>
           <FileGrid
             files={$searchResults}
@@ -822,6 +842,19 @@
   .search-bar svg {
     color: var(--text2);
     flex-shrink: 0;
+  }
+
+  .search-bar .search-spinner {
+    width: 14px;
+    height: 14px;
+    border-width: 2px;
+    flex-shrink: 0;
+  }
+
+  .searching-hint {
+    color: var(--text2);
+    font-size: 0.8rem;
+    margin-left: 8px;
   }
 
   .header-right {
