@@ -233,6 +233,11 @@ func (s *FileService) listDir(absDir, mountName, rel string, page, pageSize int,
 
 	var files []model.FileInfo
 	for _, entry := range entries {
+		// 就地回收站不出现在目录列表里：它是去重清理的内部目录，
+		// 让用户在文件管理器里直接翻进去删东西，会绕过回收站语义。
+		if entry.IsDir() && entry.Name() == trashDirName {
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil {
 			continue
@@ -356,6 +361,9 @@ func (s *FileService) ListTree(virtualPath string) ([]model.FileInfo, error) {
 				return nil // skip unreadable entries
 			}
 			if d.IsDir() {
+				if d.Name() == trashDirName {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			relToWalk, err := filepath.Rel(absDir, p)
@@ -687,6 +695,11 @@ func (s *FileService) Search(q string, virtualPath string) []model.FileInfo {
 	filepath.Walk(rootDir, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
+		}
+		// 就地回收站（去重清理时建在挂载点内的 .mini-nas-trash）不参与搜索：
+		// 里面全是用户已经决定清理的副本，搜出来只会让人以为没删干净。
+		if info.IsDir() && info.Name() == trashDirName {
+			return filepath.SkipDir
 		}
 		if !strings.Contains(strings.ToLower(info.Name()), strings.ToLower(q)) {
 			return nil
