@@ -5,7 +5,7 @@
     previewFile, searchQuery, searchResults, showSettings, notify } from './lib/stores.js'
   import { setToken, getToken, listFiles, login as apiLogin,
     register as apiRegister, mkdir, deleteFile, deleteFiles, renameFile, uploadFile, downloadFile,
-    moveFiles, searchFiles, healthCheck, setOnAuthError } from './lib/api.js'
+    moveFiles, searchFiles, healthCheck, setOnAuthError, listMounts } from './lib/api.js'
   import LoginForm from './components/LoginForm.svelte'
   import Breadcrumb from './components/Breadcrumb.svelte'
   import FileList from './components/FileList.svelte'
@@ -18,6 +18,7 @@
   import SelectionBar from './components/SelectionBar.svelte'
   import MoveDialog from './components/MoveDialog.svelte'
   import PromptDialog from './components/PromptDialog.svelte'
+  import Onboarding from './components/Onboarding.svelte'
 
   let authed = false
   let loading = true
@@ -35,6 +36,10 @@
   let renameTarget = null
   let renameValue = ''
   let deleteRequest = null
+  // 挂载点数量：null 表示尚未获取成功，避免网络异常时误判为「没有挂载点」。
+  let mountsCount = null
+  let onboardingDismissed = false
+  $: showOnboarding = mountsCount === 0 && !onboardingDismissed
 
   // 目录列表滚动分页：每次 200 条，接近底部时追加下一页。
   const PAGE_SIZE = 200
@@ -56,7 +61,8 @@
       try {
         await healthCheck()
         isAuthenticated.set(true)
-        loadDir('')
+        // 先拿到挂载点数量再结束 loading，避免「空目录」闪一下才切到引导页。
+        await Promise.all([refreshMounts(), loadDir('')])
         history = ['']
         historyIdx = 0
       } catch {
@@ -356,7 +362,17 @@
     })()
   }
 
+  async function refreshMounts() {
+    try {
+      const list = await listMounts()
+      mountsCount = (list || []).length
+    } catch {
+      mountsCount = null
+    }
+  }
+
   function handleMountsChanged() {
+    refreshMounts()
     loadDir()
   }
 
@@ -460,6 +476,7 @@
       <div class="header-left">
         <img src="/logo.png" alt="Mini-NAS" class="logo-img" />
       </div>
+      {#if !showOnboarding}
       <div class="header-center">
         <div class="search-bar">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
@@ -472,7 +489,9 @@
           />
         </div>
       </div>
+      {/if}
       <div class="header-right">
+        {#if !showOnboarding}
         <button
           class="btn btn-ghost btn-sm"
           on:click={() => $showUpload = true}
@@ -498,6 +517,7 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
           <span class="btn-text">重复文件</span>
         </button>
+        {/if}
         <button class="btn btn-ghost btn-sm" on:click={() => $showSettings = true}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span class="btn-text">存储</span>
@@ -507,6 +527,12 @@
       </div>
     </header>
 
+    {#if showOnboarding}
+      <Onboarding
+        on:addmount={() => $showSettings = true}
+        on:skip={() => onboardingDismissed = true}
+      />
+    {:else}
     <div class="toolbar">
       <div class="toolbar-inner">
       <div class="toolbar-left">
@@ -597,8 +623,13 @@
           <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="color: var(--text2);">
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
           </svg>
-          <p>此目录为空</p>
-          <button class="btn btn-primary btn-sm" on:click={() => $showUpload = true}>上传文件</button>
+          {#if mountsCount === 0}
+            <p>还没有挂载点，添加一个目录后即可开始使用</p>
+            <button class="btn btn-primary btn-sm" on:click={() => $showSettings = true}>添加挂载点</button>
+          {:else}
+            <p>此目录为空</p>
+            <button class="btn btn-primary btn-sm" on:click={() => $showUpload = true}>上传文件</button>
+          {/if}
         </div>
       {:else if $viewMode === 'grid'}
         <FileGrid
@@ -631,6 +662,7 @@
         <div class="load-more"><div class="spinner"></div></div>
       {/if}
     </main>
+    {/if}
   </div>
 
   {#if $previewFile}
@@ -787,6 +819,7 @@
     display: flex;
     gap: 8px;
     align-items: center;
+    margin-left: auto;
   }
 
   .toolbar {
