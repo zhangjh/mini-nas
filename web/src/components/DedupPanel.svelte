@@ -4,10 +4,14 @@
     listMounts, startDedupScan, dedupStatus, cancelDedupScan,
     dedupGroups, dedupStats, resolveDedup, thumbUrl, previewUrl, indexStatus
   } from '../lib/api.js'
+  import FilePreview from './FilePreview.svelte'
 
   const dispatch = createEventDispatcher()
 
   const IMAGE_EXT = /\.(jpe?g|png|gif|webp|bmp|heic|heif)$/i
+  // 后端缩略图只处理图片，视频/音频没有缩略图。给它们一个播放按钮，
+  // 点开走 FilePreview 的 <video>/<audio>，比显示一个 MP4 色块有用得多。
+  const MEDIA_EXT = /\.(mp4|mkv|avi|mov|webm|m4v|mp3|wav|flac|ogg|aac|m4a)$/i
 
   let mounts = []
   let selected = []
@@ -25,6 +29,7 @@
   let mode = 'delete'
   let busy = ''
   let lastResult = ''
+  let previewFile = null
 
   $: running = job && (job.state === 'RUNNING' || job.state === 'PENDING')
   $: percent = running && job.total > 0 ? Math.min(100, (job.done / job.total) * 100) : 0
@@ -284,6 +289,12 @@
     return p.split('/').pop()
   }
 
+  // 复用 FilePreview 播放视频/音频：它内部用 previewUrl 拉流，后端 Preview
+  // 走 http.ServeContent，支持 Range，可以拖动进度条。
+  function openPreview(path) {
+    previewFile = { path, name: baseName(path), is_dir: false }
+  }
+
   function close(e) {
     if (e && e.target !== e.currentTarget) return
     dispatch('close')
@@ -394,6 +405,14 @@
                        on:click|stopPropagation title="点击查看大图">
                       <img class="thumb" src={thumbUrl(m.path)} alt="" loading="lazy" />
                     </a>
+                  {:else if MEDIA_EXT.test(m.path)}
+                    <button type="button" class="thumb thumb-play"
+                      on:click|stopPropagation|preventDefault={() => openPreview(m.path)}
+                      title="点击播放预览">
+                      <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <path d="M8 5v14l11-7z" />
+                      </svg>
+                    </button>
                   {:else}
                     <span class="thumb thumb-file">{fileExt(m.path)}</span>
                   {/if}
@@ -421,6 +440,10 @@
     {/if}
   </div>
 </div>
+
+{#if previewFile}
+  <FilePreview file={previewFile} on:close={() => (previewFile = null)} />
+{/if}
 
 <style>
   .overlay {
@@ -615,6 +638,19 @@
     color: var(--text2);
     letter-spacing: 0.02em;
   }
+  /* 视频/音频没有缩略图，给个播放按钮：点开就能看，比扩展名色块有用。 */
+  .thumb-play {
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    color: #fff;
+    background: rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.15s;
+  }
+  .thumb-play:hover { background: rgba(0, 0, 0, 0.78); }
   .member-main {
     flex: 1;
     display: flex;

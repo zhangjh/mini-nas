@@ -11,8 +11,8 @@
   $: {
     if (file.is_dir) type = 'dir'
     else if (/\.(jpg|jpeg|png|gif|webp|bmp)$/i.test(file.name)) type = 'image'
-    else if (/\.(mp4|mkv|avi|mov|webm)$/i.test(file.name)) type = 'video'
-    else if (/\.(mp3|wav|flac|ogg|aac)$/i.test(file.name)) type = 'audio'
+    else if (/\.(mp4|m4v|mkv|avi|mov|webm)$/i.test(file.name)) type = 'video'
+    else if (/\.(mp3|wav|flac|ogg|aac|m4a)$/i.test(file.name)) type = 'audio'
     else if (/\.pdf$/i.test(file.name)) type = 'pdf'
     else if (/\.(txt|md|log|csv|json|xml|yaml|yml|go|py|js|ts|html|css|java|rs)$/i.test(file.name)) type = 'text'
     else type = 'unknown'
@@ -40,6 +40,16 @@
 
   function handleMediaError() {
     mediaError = true
+  }
+
+  // 直接走 previewUrl 下载：同一源，download 属性生效，文件名用真实名。
+  // MKV/AVI 这类容器浏览器常常解不了码，给一条退路，别让用户对着
+  // 「视频加载失败」干瞪眼。
+  function downloadCurrent() {
+    const a = document.createElement('a')
+    a.href = previewUrl(file.path)
+    a.download = file.name
+    a.click()
   }
 
   onMount(() => {
@@ -95,7 +105,14 @@
         {/if}
       {:else if type === 'video'}
         {#if mediaError}
-          <div class="preview-error">视频加载失败</div>
+          <div class="preview-unknown">
+            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--text2)" stroke-width="1.5">
+              <rect x="2" y="4" width="20" height="16" rx="2"/>
+              <path d="M10 9l5 3-5 3z"/>
+            </svg>
+            <p>浏览器无法播放该视频格式（常见于 MKV / AVI，或编码不受支持）</p>
+            <button class="btn btn-primary" on:click={downloadCurrent}>下载后用本地播放器打开</button>
+          </div>
         {:else}
           <video class="preview-video" src={previewUrl(file.path)} controls autoplay on:error={handleMediaError}></video>
         {/if}
@@ -125,7 +142,7 @@
             <polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>
           </svg>
           <p>无法预览此文件格式</p>
-          <button class="btn btn-primary" on:click={() => { const a = document.createElement('a'); a.href = previewUrl(file.path); a.download = file.name; a.click() }}>下载文件</button>
+          <button class="btn btn-primary" on:click={downloadCurrent}>下载文件</button>
         </div>
       {/if}
       {#if canNavigate}
@@ -142,7 +159,9 @@
     position: fixed;
     inset: 0;
     background: rgba(0,0,0,0.6);
-    z-index: 100;
+    /* 全屏预览是叠在最上层的：它可能从去重面板（z-index 400）、语义检索
+       （400）这类本身已经很高的浮层里打开，层级必须高过它们。 */
+    z-index: 900;
     display: flex;
     align-items: center;
     justify-content: center;
