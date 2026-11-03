@@ -21,12 +21,12 @@ const gpuRenderNode = "/dev/dri/renderD128"
 
 // nvidiaDeviceNode / nvidiaDriverVersion 用来判断容器里是否真的透传了 NVIDIA GPU。
 const (
-	nvidiaDeviceNode      = "/dev/nvidia0"
-	nvidiaDriverVersion   = "/proc/driver/nvidia/version"
-	providerAuto          = "auto"
-	providerOpenVINO      = "openvino"
-	providerCUDA          = "cuda"
-	providerCPU           = "cpu"
+	nvidiaDeviceNode    = "/dev/nvidia0"
+	nvidiaDriverVersion = "/proc/driver/nvidia/version"
+	providerAuto        = "auto"
+	providerOpenVINO    = "openvino"
+	providerCUDA        = "cuda"
+	providerCPU         = "cpu"
 )
 
 // onnxruntime 的环境初始化是进程级的，只能做一次。
@@ -290,7 +290,7 @@ func openImageSession(path string, meta Meta, provider, precision string, thread
 	return &imgRunner{sess: sess, in: in, out: out}, nil
 }
 
-func openTextSession(path string, meta Meta, gpu bool, precision string, threads int) (*txtRunner, error) {
+func openTextSession(path string, meta Meta, provider, precision string, threads int) (*txtRunner, error) {
 	seq := int64(meta.SeqLen)
 	ids, err := ort.NewEmptyTensor[int64](ort.NewShape(1, seq))
 	if err != nil {
