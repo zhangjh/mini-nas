@@ -35,6 +35,7 @@
   let loadingText = false
   let mediaError = false
   let mediaLoading = false
+  let posterFailed = false
 
   // 媒体地址只在 file 变化时重算，版本号用文件 mtime。
   //
@@ -47,7 +48,7 @@
   $: mediaSrc = previewUrl(file.path, file.mod_time || file.mtime)
 
   // Reset error state when file changes (e.g. navigating between images).
-  $: file, mediaError = false
+  $: file, mediaError = false, posterFailed = false
 
   function handleMediaError() {
     mediaError = true
@@ -116,12 +117,14 @@
         {/if}
       {:else if type === 'video'}
         {#if mediaError}
-          <div class="preview-unknown">
-            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--text2)" stroke-width="1.5">
-              <rect x="2" y="4" width="20" height="16" rx="2"/>
-              <path d="M10 9l5 3-5 3z"/>
-            </svg>
-            <p>浏览器无法播放该视频格式（常见于 MKV / AVI，或编码不受支持）</p>
+          <!-- 浏览器解不了码（HEVC Main10、MKV、AVI 常见）时不硬播，
+               直接展示服务端 ffmpeg 抽的封面，用户至少能看到画面判断内容。 -->
+          <div class="preview-fallback">
+            {#if !posterFailed}
+              <img class="fallback-poster" src={thumbUrl(file.path)} alt=""
+                on:error={() => (posterFailed = true)} />
+            {/if}
+            <p class="fallback-tip">浏览器无法解码该视频（HEVC / MKV 等格式不受支持），以上为服务端抽取的封面帧</p>
             <button class="btn btn-primary" on:click={downloadCurrent}>下载后用本地播放器打开</button>
           </div>
         {:else}
@@ -277,6 +280,30 @@
     justify-content: center;
     background: rgba(0, 0, 0, 0.35);
     pointer-events: none;
+  }
+
+  /* 解不了码时的降级视图：用服务端抽的封面替代播放器。 */
+  .preview-fallback {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    padding: 20px;
+    width: 100%;
+    background: var(--surface);
+  }
+  .fallback-poster {
+    max-width: 100%;
+    max-height: 56vh;
+    object-fit: contain;
+    border-radius: 6px;
+  }
+  .fallback-tip {
+    font-size: 0.85rem;
+    color: var(--text2);
+    text-align: center;
+    max-width: 520px;
+    margin: 0;
   }
 
   .audio-player {
