@@ -11,6 +11,7 @@ require (
 	golang.org/x/crypto v0.24.0
 	golang.org/x/image v0.0.0-20191009234506-e7c1f5e7dbb8
 	golang.org/x/text v0.16.0
+	modernc.org/sqlite v1.34.5
 )
 
 require (
@@ -22,5 +23,4 @@ require (
 	modernc.org/libc v1.55.3 // indirect
 	modernc.org/mathutil v1.6.0 // indirect
 	modernc.org/memory v1.8.0 // indirect
-	modernc.org/sqlite v1.34.5 // indirect
 )

@@ -244,7 +244,7 @@ func Load(path string) (*Config, error) {
 
 	cfg.HostRoot = os.Getenv("HOST_ROOT")
 
-	cfg.ensureDirs()
+	cfg.EnsureDirs()
 	return cfg, nil
 }
 
@@ -281,7 +281,7 @@ func (c *Config) Save(path string) error {
 	return os.WriteFile(path, data, 0644)
 }
 
-func (c *Config) ensureDirs() {
+func (c *Config) EnsureDirs() {
 	dirs := []string{c.DataDir, c.UploadDir, c.ThumbCacheDir(), c.DBPath(), c.TrashDir()}
 	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0755); err != nil {

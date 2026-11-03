@@ -42,6 +42,11 @@ func main() {
 	if *dataDir != "" {
 		cfg.DataDir = *dataDir
 		cfg.UploadDir = filepath.Join(cfg.DataDir, "files")
+		// -data 覆盖后必须重建目录：config.Load 内的 EnsureDirs 在覆盖前执行，
+		// 用的是覆盖前的 data_dir（容器内为 /app/data，属临时层），覆盖后 /data
+		// 下的缩略图/回收站/数据库等目录并未落盘。这里补一次，确保服务端工作目录
+		// 在持久卷上真实存在。（挂载点改由用户在运行时手动添加，不再自动创建。）
+		cfg.EnsureDirs()
 	}
 
 	// 必须在 -data 覆盖之后再解析，否则容器里会指向 /app/data。
@@ -67,12 +72,6 @@ func main() {
 
 	mountSvc := service.NewMountService(cfg.DBPath())
 	userSvc := service.NewUserService(cfg.DBPath())
-
-	// 全新部署的挂载表是空的，而所有文件读写都要先经挂载点解析，
-	// 不兜底的话首次上传必然 mount not found。
-	if m := mountSvc.AddDefaultMount(cfg.UploadDir); m != nil {
-		log.Printf("Default upload mount: %s -> %s (local)", m.Name, m.Path)
-	}
 
 	fileSvc := service.NewFileService(mountSvc, cfg.HostRoot)
 	thumbSvc := service.NewThumbnailService(cfg.ThumbCacheDir())
@@ -252,7 +251,8 @@ func resolveModelDir(configured, dataDir, modelID string) string {
 
 // excludedPaths 返回不参与去重扫描的目录（服务端自身产生的数据）。
 //
-// 注意不能把 UploadDir 排除掉——它是默认挂载点，属于用户数据。
+// 注意不能把 UploadDir 目录排除掉——用户完全可能把上传目录手动加为挂载点，
+// 它属于用户数据，必须参与去重扫描。
 func excludedPaths(cfg *config.Config) []string {
 	candidates := []string{cfg.ThumbCacheDir(), cfg.TrashDir(), cfg.DBPath()}
 	out := make([]string, 0, len(candidates))
