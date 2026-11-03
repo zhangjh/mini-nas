@@ -123,11 +123,12 @@ func main() {
 		searchSvc *service.SearchService
 	)
 	if cfg.AI.Enabled {
-		log.Printf("语义检索: model_dir=%s device=%s precision=%s", modelDir, cfg.AI.Device, cfg.AI.Precision)
+		log.Printf("语义检索: model_dir=%s device=%s provider=%s precision=%s", modelDir, cfg.AI.Device, cfg.AI.Provider, cfg.AI.Precision)
 		engine, err := ai.New(ai.Config{
 			ModelDir:      modelDir,
 			ModelID:       cfg.AI.ModelID,
 			Device:        cfg.AI.Device,
+			Provider:      cfg.AI.Provider,
 			Precision:     cfg.AI.Precision,
 			ORTLib:        cfg.AI.ORTLib,
 			Threads:       cfg.AI.Threads,

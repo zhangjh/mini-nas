@@ -36,6 +36,9 @@ type Config struct {
 	ModelID string
 	// Device 支持 "GPU" / "CPU"。GPU 不可用时自动降级并在日志里告警。
 	Device string
+	// Provider 选择 GPU 执行后端：auto / openvino / cuda / cpu。
+	// auto 会尝试当前镜像支持的后端，不匹配则继续降级。
+	Provider string
 	// Precision 仅 GPU 生效，实测 FP16 余弦 0.99999。
 	Precision string
 	// ORTLib 是 libonnxruntime.so 的绝对路径；为空时用系统的默认搜索路径。
