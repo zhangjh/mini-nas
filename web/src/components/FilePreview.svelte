@@ -37,6 +37,33 @@
   let mediaLoading = false
   let posterFailed = false
 
+  // 图片加载完成前，先用列表页已经缓存过的小缩略图占位：
+  // 原图动辄几 MB（手机 12MP 起），打开预览不该先黑屏等网络。
+  // thumbUrl 与文件列表里用的是同一个地址，命中浏览器缓存。
+  $: imgStyle = type === 'image'
+    ? `background-image:url("${thumbUrl(file.path)}")`
+    : ''
+
+  // 预取左右相邻图片：轮播点下一张时原图通常已经在 HTTP 缓存里，不用再等。
+  // Image 对象必须保留引用，否则未完成的请求可能被浏览器取消。
+  // 只预取前后各一张：一张解码后的 12MP 原图占几十 MB，预取太多反而拖慢内存。
+  const preloaded = new Map()
+  function preloadNeighbors() {
+    for (const offset of [1, -1]) {
+      const f = imageFiles[currentIndex + offset]
+      if (!f) continue
+      const url = previewUrl(f.path, f.mod_time || f.mtime)
+      if (preloaded.has(url)) continue
+      const img = new Image()
+      img.decoding = 'async'
+      // 相邻图只做预热，别和当前这张抢带宽。
+      img.fetchPriority = 'low'
+      img.src = url
+      preloaded.set(url, img)
+      if (preloaded.size > 6) preloaded.delete(preloaded.keys().next().value)
+    }
+  }
+
   // 媒体地址只在 file 变化时重算，版本号用文件 mtime。
   //
   // 不能写成内联的 src={previewUrl(file.path)}：previewUrl 里带时间戳，任何
@@ -49,6 +76,8 @@
 
   // Reset error state when file changes (e.g. navigating between images).
   $: file, mediaError = false, posterFailed = false
+
+  $: if (type === 'image' && imageFiles.length && currentIndex >= 0) preloadNeighbors()
 
   function handleMediaError() {
     mediaError = true
@@ -113,7 +142,8 @@
         {#if mediaError}
           <div class="preview-error">图片加载失败</div>
         {:else}
-          <img src={mediaSrc} alt={file.name} class="preview-image" on:error={handleMediaError} />
+          <img src={mediaSrc} alt={file.name} class="preview-image" style={imgStyle}
+            decoding="async" on:error={handleMediaError} />
         {/if}
       {:else if type === 'video'}
         {#if mediaError}
@@ -261,9 +291,14 @@
   }
 
   .preview-image {
-    max-width: 100%;
-    max-height: 80vh;
-    object-fit: contain;
+    /* 固定展示框，原图未就绪时缩略图占位才有尺寸可画；
+       scale-down 保证不把小于容器的图片放大。 */
+    width: 100%;
+    height: 80vh;
+    object-fit: scale-down;
+    background-repeat: no-repeat;
+    background-position: center;
+    background-size: contain;
   }
 
   .preview-video {
