@@ -25,7 +25,7 @@
   /* 页面内容最大宽度与两侧留白；列表列宽由表头和数据行共用，保证对齐。 */
   --page-max: 1200px;
   --page-pad: 32px;
-  --col-gap: 8px;
+  --col-gap: 24px;
   --list-cols: 32px 28px minmax(0, 1fr) 88px 150px 96px;
 }
 
@@ -178,6 +178,7 @@ input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(59,130,24
 @media (max-width: 768px) {
   :root {
     --page-pad: 12px;
+    --col-gap: 12px;
     --list-cols: 28px 28px minmax(0, 1fr) 64px 0px 92px;
   }
 }
@@ -185,7 +186,7 @@ input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(59,130,24
 @media (max-width: 480px) {
   :root {
     --page-pad: 10px;
-    --col-gap: 6px;
+    --col-gap: 8px;
     --list-cols: 22px 24px minmax(0, 1fr) 52px 0px 88px;
   }
 }
