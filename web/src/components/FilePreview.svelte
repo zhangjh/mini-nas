@@ -4,6 +4,8 @@
 
   export let file
   export let files = []
+  // 外层目录列表是否还有下一页：决定滑到已加载末尾时「下一张」是否仍可点。
+  export let hasMore = false
   const dispatch = createEventDispatcher()
 
   let type = 'unknown'
@@ -28,7 +30,17 @@
     if (currentIndex > 0) dispatch('navigate', imageFiles[currentIndex - 1])
   }
   function next() {
-    if (currentIndex >= 0 && currentIndex < imageFiles.length - 1) dispatch('navigate', imageFiles[currentIndex + 1])
+    if (currentIndex < 0) return
+    const target = imageFiles[currentIndex + 1]
+    if (target) {
+      pendingNext = false
+      dispatch('navigate', target)
+      return
+    }
+    // 已经是当前已加载集合的最后一张：请求外层补下一页，
+    // 数据到达后由下面的 reactive 自动前进，用户不用再点一次。
+    pendingNext = true
+    dispatch('needmore')
   }
 
   let textContent = ''
@@ -36,6 +48,8 @@
   let mediaError = false
   let mediaLoading = false
   let posterFailed = false
+  // 在最后一页的边界点了「下一张」，等外层加载完新数据后自动前进一张。
+  let pendingNext = false
   // 缩略图只在原图加载完成前占位。横图缩略图配竖图原图时，背景是 contain
   // 铺满整个展示框，不撤掉就会在竖图两侧留下一圈横图残影。
   let imgLoaded = false
@@ -78,9 +92,25 @@
   $: mediaSrc = previewUrl(file.path, file.mod_time || file.mtime)
 
   // Reset error state when file changes (e.g. navigating between images).
-  $: file, mediaError = false, posterFailed = false, imgLoaded = false
+  $: file, mediaError = false, posterFailed = false, imgLoaded = false, pendingNext = false
 
   $: if (type === 'image' && imageFiles.length && currentIndex >= 0) preloadNeighbors()
+
+  // 轮播到「已加载集合」末尾前 2 张时，通知外层补下一页：
+  // 用户点到本页最后一张时新数据通常已经到位，轮播不会卡在分页边界。
+  // 是否还有下一页由外层判断；搜索结果、去重面板没有可翻页的文件集，事件会被忽略。
+  $: if (type === 'image' && imageFiles.length && currentIndex >= imageFiles.length - 2) {
+    dispatch('needmore')
+  }
+
+  // 在页边界点过「下一张」时，新一页数据追加进来后自动前进。
+  $: if (pendingNext && imageFiles.length) {
+    const target = imageFiles[currentIndex + 1]
+    if (target) {
+      pendingNext = false
+      dispatch('navigate', target)
+    }
+  }
 
   function handleMediaError() {
     mediaError = true
@@ -200,7 +230,7 @@
         </div>
       {/if}
       {#if canNavigate}
-        <button class="nav-btn nav-next" on:click={next} disabled={currentIndex >= imageFiles.length - 1} title="下一张 (→)">
+        <button class="nav-btn nav-next" on:click={next} disabled={currentIndex >= imageFiles.length - 1 && !hasMore} title="下一张 (→)">
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
         </button>
       {/if}

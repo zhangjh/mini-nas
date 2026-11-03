@@ -31,6 +31,14 @@
   // 移动对话框：moveTargets 为待移动条目，空数组表示未打开。
   let moveTargets = []
 
+  // 目录列表滚动分页：每次 200 条，接近底部时追加下一页。
+  const PAGE_SIZE = 200
+  let page = 0          // 当前已加载到第几页
+  let hasMore = false
+  let loadingMore = false
+  // 目录/排序切换后，丢弃仍在途的旧分页响应，避免把上一个目录的数据追加进来。
+  let loadToken = 0
+
   isAuthenticated.subscribe(v => authed = v)
 
   onMount(async () => {
@@ -56,20 +64,94 @@
 
   async function loadDir(dir) {
     if (dir === undefined) dir = $currentPath
+    const token = ++loadToken
     $isLoading = true
     $selectedFiles = new Set()
+    page = 0
+    hasMore = false
     try {
       const data = await listFiles(dir, {
         sortBy: $sortBy,
-        sortDesc: $sortDesc
+        sortDesc: $sortDesc,
+        page: 1,
+        pageSize: PAGE_SIZE
       })
-      files.set(data.items || [])
+      if (token !== loadToken) return
+      const items = data.items || []
+      files.set(items)
       totalFiles.set(data.total || 0)
       currentPath.set(data.path || dir)
+      page = 1
+      hasMore = items.length < (data.total || 0)
     } catch (e) {
-      notify(e.message, 'error')
+      if (token === loadToken) notify(e.message, 'error')
+    } finally {
+      if (token === loadToken) $isLoading = false
     }
-    $isLoading = false
+  }
+
+  // 滑到接近底部时追加下一页。分页期间滚动事件会连续触发，用 loadingMore 去重。
+  async function loadMore() {
+    if ($isLoading || loadingMore || !hasMore || searchActive) return
+    const token = loadToken
+    const nextPage = page + 1
+    loadingMore = true
+    try {
+      const data = await listFiles($currentPath, {
+        sortBy: $sortBy,
+        sortDesc: $sortDesc,
+        page: nextPage,
+        pageSize: PAGE_SIZE
+      })
+      if (token !== loadToken) return
+      const items = data.items || []
+      const loadedBefore = $files.length
+      files.update(list => [...list, ...items])
+      totalFiles.set(data.total || 0)
+      page = nextPage
+      hasMore = loadedBefore + items.length < (data.total || 0)
+    } catch (e) {
+      if (token === loadToken) notify(e.message, 'error')
+    } finally {
+      loadingMore = false
+    }
+  }
+
+  function handleContentScroll(e) {
+    if ($isLoading || searchActive) return
+    const el = e.currentTarget
+    // 提前 400px 预加载，滚到底时下一页通常已经就绪。
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 400) {
+      loadMore()
+    }
+  }
+
+  // 删除后不改整页 loading，只静默重拉「已经加载过的那几页」：
+  // 这样后面的条目会补上来，已加载窗口保持连续，滚动位置也不会被清空。
+  async function refreshLoadedPages() {
+    if (searchActive || page < 1) return
+    const token = ++loadToken
+    const pagesLoaded = page
+    try {
+      const results = await Promise.all(
+        Array.from({ length: pagesLoaded }, (_, i) =>
+          listFiles($currentPath, {
+            sortBy: $sortBy,
+            sortDesc: $sortDesc,
+            page: i + 1,
+            pageSize: PAGE_SIZE
+          }))
+      )
+      if (token !== loadToken) return
+      const items = results.flatMap(d => d.items || [])
+      const total = results[0]?.total || 0
+      files.set(items)
+      totalFiles.set(total)
+      page = pagesLoaded
+      hasMore = items.length < total
+    } catch (e) {
+      if (token === loadToken) notify(e.message, 'error')
+    }
   }
 
   async function handleLogin(username, password) {
@@ -150,6 +232,27 @@
     }
   }
 
+  // 删除成功后只把对应条目从当前视图剔除，不再整页重新拉目录：
+  // loadDir() 会置 isLoading=true，让整个文件列表闪一下 loading。
+  // 返回实际从当前目录移除的条数，用来同步顶部的项目计数。
+  function removeFromView(paths) {
+    const doomed = new Set(paths)
+    let removedFromDir = 0
+    files.update(list => {
+      const rest = list.filter(f => !doomed.has(f.path))
+      removedFromDir = list.length - rest.length
+      return rest
+    })
+    searchResults.update(list => list.filter(f => !doomed.has(f.path)))
+    if (removedFromDir) {
+      totalFiles.update(n => Math.max(0, n - removedFromDir))
+    }
+    $selectedFiles = new Set([...$selectedFiles].filter(p => !doomed.has(p)))
+    if ($previewFile && doomed.has($previewFile.path)) {
+      $previewFile = null
+    }
+  }
+
   // 删除的确认集中在这里：列表行按钮、右键菜单、预览面板都会走到同一个入口，
   // 避免各组件各写一套提示（有的写、有的漏写——行内垃圾桶按钮此前就是直删）。
   async function handleDelete(path) {
@@ -163,7 +266,9 @@
     try {
       await deleteFile(path)
       notify('已删除', 'success')
-      loadDir()
+      removeFromView([path])
+      // 局部刷新：静默重拉已加载的页，后一条目补位，不出现整页 loading。
+      refreshLoadedPages()
     } catch (e) {
       notify(e.message, 'error')
     }
@@ -286,7 +391,13 @@
         notify(`已删除 ${deleted} 项${skipped ? `，${skipped} 项已不存在` : ''}`, 'success')
       }
       $selectedFiles = new Set()
-      loadDir()
+      // deleted=成功删除，skipped=路径本来就不存在（视同已消失），两者都从视图里去掉；
+      // failed 保留在列表里，用户能看到并重试。
+      const gone = results
+        .filter(i => i.status === 'deleted' || i.status === 'skipped')
+        .map(i => i.source)
+      removeFromView(gone)
+      refreshLoadedPages()
     } catch (e) {
       notify(e.message, 'error')
     }
@@ -421,7 +532,7 @@
       />
     {/if}
 
-    <main class="content">
+    <main class="content" on:scroll={handleContentScroll}>
       {#if $isLoading}
         <div class="loading"><div class="spinner"></div></div>
       {:else if searchActive && $searchQuery}
@@ -476,6 +587,9 @@
           on:selectall={handleSelectAll}
         />
       {/if}
+      {#if loadingMore}
+        <div class="load-more"><div class="spinner"></div></div>
+      {/if}
     </main>
   </div>
 
@@ -483,8 +597,10 @@
     <FilePreview
       file={$previewFile}
       files={searchActive ? $searchResults : $files}
+      hasMore={!searchActive && hasMore}
       on:close={() => $previewFile = null}
       on:navigate={e => $previewFile = e.detail}
+      on:needmore={() => { if (!searchActive) loadMore() }}
     />
   {/if}
 
@@ -694,6 +810,13 @@
     align-items: center;
     justify-content: center;
     padding: 64px;
+  }
+
+  .load-more {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px 0 24px;
   }
 
   .empty-state {
