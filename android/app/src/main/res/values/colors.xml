@@ -8,4 +8,6 @@
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
     <color name="primary">#FF4F6BED</color>
+    <!-- 自适应图标背景：与图标前景的白色图形同源，纯品牌蓝保证任何遮罩都不会露出浅色边。 -->
+    <color name="ic_launcher_background">#FF4B6CEF</color>
 </resources>
