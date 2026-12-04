@@ -79,6 +79,28 @@ data class SyncedFileEntry(
 )
 
 /**
+ * A file that failed to upload and still needs another attempt.
+ *
+ * The watermark ([SyncStore.getLastSyncAt]) only records how far the *scan*
+ * has progressed. Files older than the watermark are never returned by the
+ * collection step again, so anything that failed must be kept here — the
+ * next run retries this queue on top of the newly scanned files instead of
+ * re-collecting (and re-checking) the whole library.
+ */
+@Serializable
+data class PendingUpload(
+    val relativeParent: String,
+    val relativePath: String,
+    /** Content URI that was used last time; MediaStore and SAF URIs are stable. */
+    val uri: String,
+    val size: Long,
+    val lastModified: Long,
+    val mimeType: String,
+    val attempts: Int = 1,
+    val lastError: String = "",
+)
+
+/**
  * Persists sync task definitions and per-file upload history as JSON in
  * DataStore. History is append-only and capped at [MAX_HISTORY] entries to
  * keep storage bounded.
@@ -90,6 +112,7 @@ class SyncStore(private val context: Context) {
     private val keyHistory = stringPreferencesKey("history_json")
     private val keySyncedPrefix = "synced_files_"
     private val keyLastSyncAtPrefix = "last_sync_at_"
+    private val keyPendingPrefix = "pending_upload_"
 
     val tasks: Flow<List<SyncTaskDef>> = context.syncDataStore.data.map { prefs ->
         prefs[keyTasks]?.let { runCatching { json.decodeFromString(ListSerializer(SyncTaskDef.serializer()), it) }.getOrNull() } ?: emptyList()
@@ -175,9 +198,11 @@ class SyncStore(private val context: Context) {
 
     /**
      * Persists [timestamp] as the new last-sync watermark for [syncKey].
-     * Only call this after a sync run with no failures, so that failed
-     * files (whose lastModified is <= [timestamp]) are retried on the
-     * next run instead of being skipped.
+     *
+     * The watermark only describes scan progress, not upload success: files
+     * that failed are kept in the retry queue ([savePending]) and get
+     * another attempt next run. Advancing it regardless of failures is what
+     * keeps a single stuck file from forcing a full re-scan forever.
      */
     suspend fun saveLastSyncAt(syncKey: String, timestamp: Long) {
         context.syncDataStore.edit { prefs ->
@@ -185,7 +210,48 @@ class SyncStore(private val context: Context) {
         }
     }
 
+    /**
+     * Files that failed to upload in earlier runs and are still owed a
+     * retry. Empty when everything older than the watermark made it, which
+     * is the normal steady state.
+     */
+    suspend fun getPending(syncKey: String): List<PendingUpload> {
+        val prefs = context.syncDataStore.data.first()
+        val raw = prefs[stringPreferencesKey(keyPendingPrefix + syncKey)]
+        return raw?.let {
+            runCatching { json.decodeFromString(ListSerializer(PendingUpload.serializer()), it) }
+                .getOrNull()
+        } ?: emptyList()
+    }
+
+    /**
+     * Replaces the retry queue for [syncKey]. Capped at [MAX_PENDING] so a
+     * server outage that fails thousands of files cannot grow DataStore
+     * without bound — the overflow is simply re-collected by the next full
+     * scan (the watermark is not advanced past the cap).
+     */
+    suspend fun savePending(syncKey: String, entries: List<PendingUpload>) {
+        context.syncDataStore.edit { prefs ->
+            val key = stringPreferencesKey(keyPendingPrefix + syncKey)
+            if (entries.isEmpty()) {
+                prefs.remove(key)
+            } else {
+                prefs[key] = json.encodeToString(
+                    ListSerializer(PendingUpload.serializer()),
+                    entries.take(MAX_PENDING),
+                )
+            }
+        }
+    }
+
     companion object {
         private const val MAX_HISTORY = 500
+
+        /**
+         * Hard cap on the retry queue. Also consulted by [SyncEngine]: once
+         * the queue would overflow, the watermark is left alone so the
+         * overflow is picked up by a normal scan instead of being dropped.
+         */
+        internal const val MAX_PENDING = 2000
     }
 }

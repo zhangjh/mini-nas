@@ -6,7 +6,9 @@ import android.net.Uri
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import com.mininas.client.MiniNasApp
+import com.mininas.client.data.prefs.PendingUpload
 import com.mininas.client.data.prefs.SyncHistoryEntry
+import com.mininas.client.data.prefs.SyncStore
 import com.mininas.client.data.prefs.SyncTaskDef
 import com.mininas.client.data.prefs.SyncedFileEntry
 import com.mininas.client.data.repo.toErrorMessage
@@ -25,6 +27,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import retrofit2.HttpException
+import java.io.FileNotFoundException
 import java.util.UUID
 
 /**
@@ -44,8 +47,11 @@ import java.util.UUID
  *   collection stops at the watermark, so old files are skipped early.
  *
  * Both paths share the same watermark ([SyncStore.getLastSyncAt]) and
- * upload logic. The watermark is only advanced on a clean run (no
- * failures), so failed files are retried next time.
+ * upload logic. The watermark records how far the *scan* has progressed and
+ * is advanced whenever the scan completed, independent of upload outcomes;
+ * files that failed are carried in a retry queue ([SyncStore.getPending])
+ * and attempted again on the next run. Tying the watermark to a completely
+ * clean run meant one bad file turned every later run into a full re-scan.
  *
  * Upload path is intentionally minimal — no per-file `mkdir`. The watermark
  * + local manifest already guarantee we only ship files that are new or
@@ -154,16 +160,54 @@ class SyncEngine(
         }
 
         val files = mutableListOf<DocEntry>()
-        val maxLastModified = if (task.mediaRoot != null) {
-            collectFromMediaStore(task.mediaRoot, files, task.id, lastSyncAt)
-        } else {
-            val root = DocumentFile.fromTreeUri(app, Uri.parse(task.sourceUri))
-            if (root == null || !root.exists()) {
-                bus.update(task.id) { it.copy(phase = TaskProgress.Phase.FAILED, message = "无法访问源目录") }
-                return
+        val maxLastModified: Long
+        try {
+            maxLastModified = if (task.mediaRoot != null) {
+                collectFromMediaStore(task.mediaRoot, files, task.id, lastSyncAt)
+            } else {
+                val root = DocumentFile.fromTreeUri(app, Uri.parse(task.sourceUri))
+                if (root == null || !root.exists()) {
+                    bus.update(task.id) { it.copy(phase = TaskProgress.Phase.FAILED, message = "无法访问源目录") }
+                    return
+                }
+                collect(root, "", files, task.id, lastSyncAt)
             }
-            collect(root, "", files, task.id, lastSyncAt)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // A walk that throws used to escape runSync entirely, leaving the
+            // task stuck in SCANNING forever (and the foreground service
+            // alive with a dead notification).
+            bus.update(task.id) {
+                it.copy(phase = TaskProgress.Phase.FAILED, message = "扫描失败：${e.toErrorMessage()}")
+            }
+            return
         }
+
+        // Retry queue carried over from earlier runs. These files are at or
+        // below the watermark, so the collectors above never return them
+        // again — without this queue a single failed upload would silently
+        // drop the file until the task was recreated.
+        val retryQueue = LinkedHashMap<String, PendingUpload>()
+        app.syncStore.getPending(task.syncKey).forEach { retryQueue[it.relativePath] = it }
+        if (retryQueue.isNotEmpty()) {
+            val collected = files.mapTo(HashSet(files.size)) { it.relativePath }
+            retryQueue.values.forEach { pending ->
+                if (pending.relativePath !in collected) {
+                    files.add(
+                        DocEntry(
+                            relativeParent = pending.relativeParent,
+                            relativePath = pending.relativePath,
+                            uri = Uri.parse(pending.uri),
+                            size = pending.size,
+                            lastModified = pending.lastModified,
+                            mimeType = pending.mimeType,
+                        ),
+                    )
+                }
+            }
+        }
+
         if (files.isEmpty()) {
             // No new/modified files. Advance the watermark so the next run
             // can skip the same old files, but only if we actually saw any
@@ -216,7 +260,7 @@ class SyncEngine(
                 succeeded = 0,
                 failed = 0,
                 skipped = 0,
-                message = "开始上传",
+                message = if (retryQueue.isEmpty()) "开始上传" else "开始上传（含 ${retryQueue.size} 个待重试）",
             )
         }
 
@@ -256,6 +300,7 @@ class SyncEngine(
                     (entry.lastModified == 0L || local.lastModified == entry.lastModified)
                 ) {
                     skipped++
+                    retryQueue.remove(entry.relativePath)
                     history.add(
                         SyncHistoryEntry(
                             id = UUID.randomUUID().toString(),
@@ -273,6 +318,7 @@ class SyncEngine(
                 val remoteSize = remoteFiles[entry.relativePath]
                 if (remoteSize != null && remoteSize == entry.size) {
                     skipped++
+                    retryQueue.remove(entry.relativePath)
                     manifest[entry.relativePath] = SyncedFileEntry(
                         relativePath = entry.relativePath,
                         size = entry.size,
@@ -299,6 +345,7 @@ class SyncEngine(
                 }.getOrNull()
                 if (remoteFile != null && remoteFile.size == entry.size) {
                     skipped++
+                    retryQueue.remove(entry.relativePath)
                     manifest[entry.relativePath] = SyncedFileEntry(
                         relativePath = entry.relativePath,
                         size = entry.size,
@@ -341,6 +388,7 @@ class SyncEngine(
                 }
                 if (result.isSuccess) {
                     succeeded++
+                    retryQueue.remove(entry.relativePath)
                     manifest[entry.relativePath] = SyncedFileEntry(
                         relativePath = entry.relativePath,
                         size = entry.size,
@@ -363,6 +411,7 @@ class SyncEngine(
                         // run — keep going with the remaining files.
                         err is TimeoutCancellationException -> {
                             failed++
+                            enqueueRetry(retryQueue, entry, "上传超时")
                             history.add(
                                 SyncHistoryEntry(
                                     id = UUID.randomUUID().toString(),
@@ -379,14 +428,27 @@ class SyncEngine(
                         err is CancellationException -> abortedReason = CANCELLED_MESSAGE
                         else -> {
                             failed++
+                            // Source vanished (deleted or moved on the device):
+                            // keeping it in the retry queue would report the
+                            // same failure on every run forever.
+                            val gone = err is FileNotFoundException
+                            val message = when {
+                                gone -> "源文件已不存在，已放弃"
+                                else -> err?.toErrorMessage() ?: "上传失败"
+                            }
                             if (err.isUnauthorized()) abortedReason = AUTH_EXPIRED_MESSAGE
+                            if (gone) {
+                                retryQueue.remove(entry.relativePath)
+                            } else {
+                                enqueueRetry(retryQueue, entry, message)
+                            }
                             history.add(
                                 SyncHistoryEntry(
                                     id = UUID.randomUUID().toString(),
                                     taskId = task.id,
                                     relativePath = entry.relativePath,
                                     status = "failed",
-                                    message = err?.toErrorMessage() ?: "上传失败",
+                                    message = message,
                                     size = entry.size,
                                 )
                             )
@@ -417,8 +479,21 @@ class SyncEngine(
             withContext(NonCancellable) {
                 app.syncStore.saveSyncedFiles(task.syncKey, manifest.values.toList())
                 app.syncStore.appendHistory(history)
+                app.syncStore.savePending(task.syncKey, retryQueue.values.toList())
 
-                if (failed == 0 && maxLastModified > 0) {
+                // Advance the watermark whenever the scan itself completed —
+                // failures no longer block it, because everything that failed
+                // is now in the retry queue and gets another attempt on the
+                // next run. Tying this to "the whole run had zero failures"
+                // is what made one bad file turn every later run into a full
+                // re-scan of the entire library.
+                //
+                // Skipped when the run was aborted (session gone / cancelled):
+                // the untried files are neither in the manifest nor the retry
+                // queue, so the watermark has to stay put for them to be
+                // collected again.
+                val overflowed = retryQueue.size > SyncStore.MAX_PENDING
+                if (abortedReason == null && !overflowed && maxLastModified > 0) {
                     app.syncStore.saveLastSyncAt(task.syncKey, maxLastModified)
                 }
             }
@@ -435,10 +510,31 @@ class SyncEngine(
                     current = files.size,
                     fileProgress = 1f,
                     message = abortedReason?.let { r -> "$r（成功 $succeeded，失败 $failed）" }
-                        ?: "完成：成功 $succeeded，跳过 $skipped，失败 $failed",
+                        ?: buildString {
+                            append("完成：成功 $succeeded，跳过 $skipped，失败 $failed")
+                            if (retryQueue.isNotEmpty()) append("，待重试 ${retryQueue.size}")
+                        },
                 )
             }
         }
+    }
+
+    /** Records [entry] in the retry queue with an incremented attempt count. */
+    private fun enqueueRetry(
+        queue: MutableMap<String, PendingUpload>,
+        entry: DocEntry,
+        error: String,
+    ) {
+        queue[entry.relativePath] = PendingUpload(
+            relativeParent = entry.relativeParent,
+            relativePath = entry.relativePath,
+            uri = entry.uri.toString(),
+            size = entry.size,
+            lastModified = entry.lastModified,
+            mimeType = entry.mimeType,
+            attempts = (queue[entry.relativePath]?.attempts ?: 0) + 1,
+            lastError = error,
+        )
     }
 
     /**
@@ -576,7 +672,11 @@ class SyncEngine(
         lastSyncAt: Long,
     ): Long {
         var maxLastModified = 0L
-        val files = mutableListOf<DocumentFile>()
+        // lastModified() is a per-file call into the DocumentsProvider, so it
+        // is resolved once here instead of inside the sort comparator and
+        // again in the loop below — on a 5k-file directory that halves the
+        // IPC count of a scan.
+        val files = mutableListOf<Pair<DocumentFile, Long>>()
         node.listFiles().forEach { child ->
             val name = child.name ?: return@forEach
             if (child.isDirectory) {
@@ -585,15 +685,14 @@ class SyncEngine(
                     collect(child, if (parent.isEmpty()) name else "$parent/$name", out, taskId, lastSyncAt),
                 )
             } else if (child.isFile) {
-                files.add(child)
+                files.add(child to child.lastModified())
             }
         }
 
         // Sort newest-first so we can stop at the watermark.
-        files.sortByDescending { it.lastModified() }
+        files.sortByDescending { it.second }
 
-        for (file in files) {
-            val lm = file.lastModified()
+        for ((file, lm) in files) {
             if (lm > maxLastModified) maxLastModified = lm
 
             // Once we hit a file at or below the watermark, all remaining
