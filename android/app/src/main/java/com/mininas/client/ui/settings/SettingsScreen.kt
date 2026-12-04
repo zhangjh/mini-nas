@@ -210,6 +210,10 @@ fun SettingsScreen(
             text = { Text("确定要退出当前账号吗？") },
             confirmButton = {
                 TextButton(onClick = {
+                    // Stop syncs synchronously before clearing the token:
+                    // in-flight uploads would otherwise be answered with 401
+                    // and look like an expired session.
+                    app.stopSync()
                     scope.launch { app.authRepo.logout() }
                     confirmLogout = false
                     onLogout()

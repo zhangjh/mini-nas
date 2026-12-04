@@ -30,8 +30,10 @@ class AutoSyncWorker(
         // this, but guard anyway.
         if (!app.settings.autoSync.first()) return Result.success()
 
-        // Skip entirely if not authenticated — nothing to upload.
-        if (app.settings.getToken().isNullOrBlank()) return Result.success()
+        // Skip entirely if not authenticated — nothing to upload. Without this
+        // the worker would start a sync that only produces 401s, each of which
+        // is treated as an expired session and sends the UI back to login.
+        if (app.settings.tokenSync().isNullOrBlank()) return Result.success()
 
         val tasks = app.syncStore.tasks.first()
         if (tasks.isEmpty()) return Result.success()

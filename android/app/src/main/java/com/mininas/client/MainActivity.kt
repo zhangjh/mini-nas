@@ -8,15 +8,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.mininas.client.ui.navigation.MiniNasNavGraph
 import com.mininas.client.ui.navigation.Routes
 import com.mininas.client.ui.theme.MiniNasTheme
-import kotlinx.coroutines.runBlocking
 
 class MainActivity : ComponentActivity() {
 
@@ -38,9 +35,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             MiniNasTheme {
                 val app = MiniNasApp.get()
-                val token by app.settings.token.collectAsState(initial = runBlocking { app.settings.getToken() })
+                // tokenSync() reads the in-memory cache primed in
+                // SettingsStore's constructor, so no blocking DataStore read is
+                // needed on the main thread.
                 val startDest = remember {
-                    if (runBlocking { app.settings.getToken() }.isNullOrBlank()) Routes.LOGIN else Routes.FILES
+                    if (app.settings.tokenSync().isNullOrBlank()) Routes.LOGIN else Routes.FILES
                 }
                 MiniNasNavGraph(startDestination = startDest, sessionExpired = app.sessionExpired)
             }

@@ -11,15 +11,20 @@ import com.mininas.client.data.prefs.SyncTaskDef
 import com.mininas.client.data.prefs.SyncedFileEntry
 import com.mininas.client.data.repo.toErrorMessage
 import com.mininas.client.util.PathUtil
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import retrofit2.HttpException
 import java.util.UUID
 
 /**
@@ -73,6 +78,16 @@ class SyncEngine(
 
     fun start(task: SyncTaskDef): String {
         if (running[task.id]?.isActive == true) return task.id
+        // Refuse to run without credentials. A sync started while logged out
+        // can only produce 401s, and each one used to be interpreted as an
+        // expired session — which is what reset the UI to the login screen
+        // right after a successful login.
+        if (app.settings.tokenSync().isNullOrBlank()) {
+            app.syncProgress.update(task.id) {
+                it.copy(phase = TaskProgress.Phase.FAILED, message = "未登录，已跳过同步")
+            }
+            return task.id
+        }
         val runId = UUID.randomUUID().toString()
         // Mark SCANNING synchronously so SyncService sees an active task
         // immediately when it starts collecting progress. Without this, the
@@ -111,6 +126,14 @@ class SyncEngine(
         running[taskId]?.cancel()
         running.remove(taskId)
         app.syncProgress.update(taskId) { it.copy(phase = TaskProgress.Phase.CANCELLED) }
+    }
+
+    /**
+     * Cancels every in-flight run. Called on logout and on session expiry so
+     * no upload survives into an unauthenticated state.
+     */
+    fun cancelAll() {
+        running.keys.toList().forEach { cancel(it) }
     }
 
     private suspend fun runSync(task: SyncTaskDef, runId: String) {
@@ -201,11 +224,23 @@ class SyncEngine(
         var succeeded = 0
         var failed = 0
         var skipped = 0
+        // Set when the session is gone. Once set, every remaining file is left
+        // untouched: continuing would fire one 401 per file, and the rest of
+        // the run could not succeed anyway.
+        var abortedReason: String? = null
 
         try {
             files.forEachIndexed { idx, entry ->
+                if (abortedReason != null) return@forEachIndexed
                 val cur = bus.get(task.id)
-                if (cur?.phase == TaskProgress.Phase.CANCELLED) return@forEachIndexed
+                if (cur?.phase == TaskProgress.Phase.CANCELLED) {
+                    abortedReason = CANCELLED_MESSAGE
+                    return@forEachIndexed
+                }
+                if (app.settings.tokenSync().isNullOrBlank()) {
+                    abortedReason = AUTH_EXPIRED_MESSAGE
+                    return@forEachIndexed
+                }
                 bus.update(task.id) {
                     it.copy(
                         current = idx + 1,
@@ -322,20 +357,47 @@ class SyncEngine(
                         )
                     )
                 } else {
-                    failed++
-                    history.add(
-                        SyncHistoryEntry(
-                            id = UUID.randomUUID().toString(),
-                            taskId = task.id,
-                            relativePath = entry.relativePath,
-                            status = "failed",
-                            message = result.exceptionOrNull()?.toErrorMessage() ?: "上传失败",
-                            size = entry.size,
-                        )
-                    )
+                    val err = result.exceptionOrNull()
+                    when {
+                        // Per-file timeout is not a cancellation of the whole
+                        // run — keep going with the remaining files.
+                        err is TimeoutCancellationException -> {
+                            failed++
+                            history.add(
+                                SyncHistoryEntry(
+                                    id = UUID.randomUUID().toString(),
+                                    taskId = task.id,
+                                    relativePath = entry.relativePath,
+                                    status = "failed",
+                                    message = "上传超时",
+                                    size = entry.size,
+                                )
+                            )
+                        }
+                        // Cancelled by the user / logout: not a failure, and
+                        // not worth a history entry.
+                        err is CancellationException -> abortedReason = CANCELLED_MESSAGE
+                        else -> {
+                            failed++
+                            if (err.isUnauthorized()) abortedReason = AUTH_EXPIRED_MESSAGE
+                            history.add(
+                                SyncHistoryEntry(
+                                    id = UUID.randomUUID().toString(),
+                                    taskId = task.id,
+                                    relativePath = entry.relativePath,
+                                    status = "failed",
+                                    message = err?.toErrorMessage() ?: "上传失败",
+                                    size = entry.size,
+                                )
+                            )
+                        }
+                    }
                 }
                 bus.update(task.id) { it.copy(succeeded = succeeded, failed = failed) }
             }
+        } catch (e: CancellationException) {
+            abortedReason = CANCELLED_MESSAGE
+            throw e
         } catch (e: Exception) {
             failed++
             history.add(
@@ -349,14 +411,20 @@ class SyncEngine(
                 )
             )
         } finally {
-            app.syncStore.saveSyncedFiles(task.syncKey, manifest.values.toList())
-            app.syncStore.appendHistory(history)
+            // Persisting progress must survive cancellation: a logout or a
+            // session expiry cancels the job, but the successful uploads so
+            // far still need to be recorded, otherwise they are re-uploaded.
+            withContext(NonCancellable) {
+                app.syncStore.saveSyncedFiles(task.syncKey, manifest.values.toList())
+                app.syncStore.appendHistory(history)
 
-            if (failed == 0 && maxLastModified > 0) {
-                app.syncStore.saveLastSyncAt(task.syncKey, maxLastModified)
+                if (failed == 0 && maxLastModified > 0) {
+                    app.syncStore.saveLastSyncAt(task.syncKey, maxLastModified)
+                }
             }
 
             val finalPhase = when {
+                abortedReason == CANCELLED_MESSAGE -> TaskProgress.Phase.CANCELLED
                 failed == 0 -> TaskProgress.Phase.DONE
                 succeeded == 0 -> TaskProgress.Phase.FAILED
                 else -> TaskProgress.Phase.DONE
@@ -366,11 +434,19 @@ class SyncEngine(
                     phase = finalPhase,
                     current = files.size,
                     fileProgress = 1f,
-                    message = "完成：成功 $succeeded，跳过 $skipped，失败 $failed",
+                    message = abortedReason?.let { r -> "$r（成功 $succeeded，失败 $failed）" }
+                        ?: "完成：成功 $succeeded，跳过 $skipped，失败 $failed",
                 )
             }
         }
     }
+
+    /**
+     * True when the throwable is an HTTP 401, i.e. the request reached the
+     * server but was rejected for missing/expired credentials.
+     */
+    private fun Throwable?.isUnauthorized(): Boolean =
+        this is HttpException && code() == 401
 
     /**
      * Queries MediaStore for new/modified media files under [mediaRoot].
@@ -548,5 +624,8 @@ class SyncEngine(
          * 此超时确保不会无限期卡住整个同步流程。
          */
         private const val SINGLE_UPLOAD_TIMEOUT_MS = 300_000L // 5 分钟
+
+        private const val AUTH_EXPIRED_MESSAGE = "登录已失效，同步中止"
+        private const val CANCELLED_MESSAGE = "同步已取消"
     }
 }

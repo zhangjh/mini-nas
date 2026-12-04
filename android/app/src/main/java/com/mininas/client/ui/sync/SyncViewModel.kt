@@ -101,6 +101,13 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun startTask(task: SyncTaskDef) {
+        // Never start a sync without a session: every request would be
+        // rejected with 401, which is treated as session expiry and would
+        // bounce the user back to the login screen.
+        if (mini.settings.tokenSync().isNullOrBlank()) {
+            _toast.value = "未登录，无法开始同步"
+            return
+        }
         // Start the engine first so progress is SCANNING before the service
         // begins collecting. This prevents the service from seeing an empty
         // task map and stopping itself prematurely.

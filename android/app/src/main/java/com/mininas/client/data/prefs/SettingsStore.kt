@@ -127,4 +127,28 @@ class SettingsStore(private val context: Context) {
         }
         tokenCache = null
     }
+
+    /**
+     * Clears the session only if the stored token still equals [expiredToken].
+     *
+     * Used by the 401 handler: a request that failed with 401 may have been
+     * built with a token that has already been replaced by a newer login. In
+     * that case the session must survive — clearing it would log the user out
+     * immediately after a successful login.
+     *
+     * @return true if the token matched and was cleared, false if the session
+     *         had already changed and was left untouched.
+     */
+    suspend fun clearAuthIfTokenMatches(expiredToken: String): Boolean {
+        var cleared = false
+        context.settingsDataStore.edit { prefs ->
+            if (prefs[keyToken] == expiredToken) {
+                prefs.remove(keyToken)
+                prefs.remove(keyUsername)
+                cleared = true
+            }
+        }
+        if (cleared) tokenCache = null
+        return cleared
+    }
 }

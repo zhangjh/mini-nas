@@ -98,7 +98,12 @@ class SyncService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        return START_STICKY
+        // NOT_STICKY: the service is only meaningful while a sync task is
+        // active. If the system kills the process, restarting this service
+        // would resurrect a foreground "同步" notification with no work behind
+        // it (visible even on the login screen). Auto-sync itself is driven by
+        // WorkManager, which re-runs on its own schedule.
+        return START_NOT_STICKY
     }
 
     private fun buildNotification(text: String): Notification {
@@ -138,6 +143,11 @@ class SyncService : LifecycleService() {
             } else {
                 ctx.startService(intent)
             }
+        }
+
+        /** Stops the foreground notification and the service itself. */
+        fun stop(ctx: Context) {
+            ctx.stopService(Intent(ctx, SyncService::class.java))
         }
     }
 }

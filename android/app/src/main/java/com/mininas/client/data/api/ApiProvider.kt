@@ -2,10 +2,8 @@ package com.mininas.client.data.api
 
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import kotlinx.serialization.json.Json
-import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Response
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import java.util.concurrent.TimeUnit
@@ -17,7 +15,12 @@ import java.util.concurrent.TimeUnit
  */
 class ApiProvider(
     private val tokenProvider: () -> String?,
-    private val onAuthError: (() -> Unit)? = null,
+    /**
+     * Invoked with the token that produced a 401, and only when that token is
+     * still the current one — see [AuthInterceptor] for why the identity check
+     * matters.
+     */
+    private val onAuthError: ((expiredToken: String) -> Unit)? = null,
 ) {
     private val json: Json = Json {
         ignoreUnknownKeys = true
@@ -25,7 +28,10 @@ class ApiProvider(
         explicitNulls = false
     }
 
-    private val authInterceptor = AuthInterceptor(tokenProvider)
+    private val authInterceptor = AuthInterceptor(
+        tokenProvider = tokenProvider,
+        onSessionExpired = { token -> onAuthError?.invoke(token) },
+    )
     private var fallbackInterceptor: FallbackInterceptor? = null
 
     private val okHttp: OkHttpClient = OkHttpClient.Builder()
@@ -33,7 +39,6 @@ class ApiProvider(
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
         .addInterceptor(authInterceptor)
-        .addInterceptor(authResponseInterceptor())
         .addInterceptor(HttpLoggingInterceptor().apply {
             level = HttpLoggingInterceptor.Level.BASIC
         })
@@ -68,14 +73,6 @@ class ApiProvider(
         if (normalized == currentNormalizedUrl) return
         current = build(normalized)
         currentNormalizedUrl = normalized
-    }
-
-    private fun authResponseInterceptor(): Interceptor = Interceptor { chain ->
-        val response = chain.proceed(chain.request())
-        if (response.code == 401) {
-            onAuthError?.invoke()
-        }
-        response
     }
 
     private fun build(baseUrl: String): ApiService {

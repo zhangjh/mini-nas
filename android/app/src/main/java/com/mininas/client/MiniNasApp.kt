@@ -14,6 +14,7 @@ import com.mininas.client.data.repo.FileRepository
 import com.mininas.client.sync.SyncEngine
 import com.mininas.client.sync.SyncProgressBus
 import com.mininas.client.sync.SyncScheduler
+import com.mininas.client.sync.SyncService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -52,11 +53,25 @@ class MiniNasApp : Application() {
         instance = this
         settings = SettingsStore(this)
         syncStore = SyncStore(this)
+        // Created before the API provider so the 401 handler can always reach
+        // it, even for a request fired during startup.
+        syncEngine = SyncEngine(this)
         apiProvider = ApiProvider(
             tokenProvider = { settings.tokenSync() },
-            onAuthError = {
-                appScope.launch { settings.clearAuth() }
-                _sessionExpired.tryEmit(Unit)
+            onAuthError = { expiredToken ->
+                // A 401 is only treated as "session expired" when the token
+                // that was rejected is still the stored one. Background work
+                // (e.g. a sync that outlived a logout) can produce 401s that
+                // arrive after the user has logged in again; those must not
+                // wipe the fresh session or bounce the UI back to login.
+                appScope.launch {
+                    if (settings.clearAuthIfTokenMatches(expiredToken)) {
+                        // No credentials left — stop any in-flight sync so it
+                        // cannot keep hammering the API with 401s.
+                        syncEngine.cancelAll()
+                        _sessionExpired.tryEmit(Unit)
+                    }
+                }
             },
         )
         urlSelector = ServerUrlSelector(this, settings, apiProvider)
@@ -67,7 +82,6 @@ class MiniNasApp : Application() {
         )
         authRepo = AuthRepository(apiProvider, settings)
         fileRepo = FileRepository(apiProvider)
-        syncEngine = SyncEngine(this)
 
         // On startup, force a fresh LAN probe so we begin with the right
         // route (the selector's init defaults to the public URL). The
@@ -103,6 +117,17 @@ class MiniNasApp : Application() {
             }
             mgr.createNotificationChannel(ch)
         }
+    }
+
+    /**
+     * Stops every running sync and its foreground service. Synchronous, so it
+     * can run before the token is cleared on logout: otherwise in-flight
+     * uploads would be answered with 401 by a server that no longer sees
+     * credentials, and each 401 would look like a session expiry.
+     */
+    fun stopSync() {
+        syncEngine.cancelAll()
+        SyncService.stop(this)
     }
 
     companion object {

@@ -17,6 +17,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.mininas.client.MiniNasApp
 import com.mininas.client.data.api.FileInfo
 import com.mininas.client.ui.files.FilesScreen
 import com.mininas.client.ui.login.LoginScreen
@@ -39,8 +40,13 @@ fun MiniNasNavGraph(
     if (sessionExpired != null) {
         LaunchedEffect(Unit) {
             sessionExpired.collect {
-                navController.navigate(Routes.LOGIN) {
-                    popUpTo(0) { inclusive = true }
+                // Belt and braces: only return to login when the session is
+                // really gone. A late 401 from background work must not tear
+                // down a session the user has just re-established.
+                if (MiniNasApp.get().settings.tokenSync().isNullOrBlank()) {
+                    navController.navigate(Routes.LOGIN) {
+                        popUpTo(0) { inclusive = true }
+                    }
                 }
             }
         }
