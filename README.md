@@ -245,6 +245,19 @@ make build-server
 make build-web
 ```
 
+### 发布 Android 客户端
+
+APK 的 `versionName` / `versionCode` 由版本号决定，不再写死在 `build.gradle.kts` 里：
+
+```bash
+# 打 tag 并推送，触发 Release workflow（v 前缀可省略）
+scripts/release.sh 1.0.6
+```
+
+也可以在 GitHub Actions 页面手动触发 `Release` workflow，填入版本号（如 `1.0.6`）和发布说明，
+无需打 tag 即可产出对应版本的 APK。手动触发时如果同名 tag 已存在，会自动把 tag 移到当前分支最新提交，
+并覆盖该版本原有的 Release 资源和 APK。本地构建不带参数时回落到 `build.gradle.kts` 中的默认版本。
+
 ---
 
 ## 许可证

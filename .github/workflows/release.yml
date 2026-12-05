@@ -4,9 +4,26 @@ on:
   push:
     tags:
       - 'v*'
+  # 手动打包：在 Actions 页面点 “Run workflow”，填入版本号即可产出对应版本的 APK。
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（如 1.0.6，无需 v 前缀）'
+        required: true
+        type: string
+      notes:
+        description: '发布说明（留空则使用 tag 注释，没有 tag 时使用默认文案）'
+        required: false
+        type: string
 
 permissions:
   contents: write
+
+concurrency:
+  # Keyed by version so tagging v1.0.6 and manually building 1.0.6 never run
+  # concurrently against the same tag.
+  group: release-${{ github.event.inputs.version || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -14,6 +31,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Tag annotations are needed for the release notes.
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -26,6 +46,53 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      # Version source: the pushed tag (v1.0.6) or the manual input (1.0.6).
+      - name: Resolve version
+        id: version
+        env:
+          RAW_VERSION: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          V="$(echo "$RAW_VERSION" | tr -d '[:space:]')"
+          V="${V#v}"
+          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::版本号格式不正确：'$RAW_VERSION'，应形如 1.0.6 或 v1.0.6"
+            exit 1
+          fi
+          BASE="${V%%-*}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE"
+          CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=$V versionCode=$CODE tag=v$V"
+
+      # Manual runs reuse the current branch head, so an existing tag for the
+      # same version has to be moved — otherwise the release (and the APK built
+      # from this commit) would silently point at an older commit. The old tag
+      # annotation is kept as a fallback for the release notes.
+      - name: Force-move existing tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch --tags --force --quiet || true
+          : > previous-notes.md
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists — moving it to $GITHUB_SHA"
+            git tag -l --format='%(contents)' "$TAG" > previous-notes.md || true
+            git tag -d "$TAG"
+            git push origin ":refs/tags/$TAG" || true
+          fi
+          git tag -a "$TAG" -m "Release v$VERSION_NAME"
+          # -f in case the remote tag deletion below did not stick
+          # (protected tags, transient API error).
+          git push -f origin "$TAG"
+
       - name: Decode Keystore
         run: |
           echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > android/app/release-key.jks
@@ -36,22 +103,76 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          VERSION_NAME: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: |
           cd android
-          gradle assembleRelease
+          gradle assembleRelease \
+            -PappVersionName="$VERSION_NAME" \
+            -PappVersionCode="$VERSION_CODE"
+
+      - name: Verify APK version
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          TOOL="$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
+          "$TOOL" dump badging android/app/build/outputs/apk/release/app-release.apk \
+            | grep -E "^package:" | tee /tmp/badging.txt
+          if ! grep -q "versionName='$VERSION_NAME'" /tmp/badging.txt; then
+            echo "::error::APK 中的 versionName 与预期 $VERSION_NAME 不一致，见上方输出"
+            exit 1
+          fi
+
+      - name: Rename APK
+        id: apk
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          OUT="mininas-v${VERSION_NAME}.apk"
+          mv android/app/build/outputs/apk/release/app-release.apk "$OUT"
+          echo "path=$OUT" >> "$GITHUB_OUTPUT"
 
       - name: Generate Release Notes
         id: notes
+        env:
+          INPUT_NOTES: ${{ github.event.inputs.notes }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version }}
         run: |
-          NOTES=$(git tag -l --format='%(contents)' "${{ github.ref_name }}")
-          if [ -z "$NOTES" ]; then
-            NOTES="Release ${{ github.ref_name }}"
+          set -euo pipefail
+          if [ -n "${INPUT_NOTES:-}" ]; then
+            printf '%s\n' "$INPUT_NOTES" > release-notes.md
+          elif [ -s previous-notes.md ]; then
+            # Manual re-run of an existing tag: keep the original notes.
+            cp previous-notes.md release-notes.md
+          else
+            NOTES="$(git tag -l --format='%(contents)' "$TAG" 2>/dev/null || true)"
+            if [ -z "$NOTES" ]; then NOTES="Release v$VERSION_NAME"; fi
+            printf '%s\n' "$NOTES" > release-notes.md
           fi
-          echo "$NOTES" > release-notes.md
-          echo "status=ok" >> "$GITHUB_OUTPUT"
+          cat release-notes.md
+
+      # Re-running a version replaces the previous APK instead of leaving the
+      # old (possibly broken) asset behind.
+      - name: Remove stale release assets
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release view "$TAG" --json assets --jq '.assets[].name' | while read -r name; do
+              [ -z "$name" ] || gh release delete-asset "$TAG" "$name" --yes
+            done
+          fi
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: v${{ steps.version.outputs.version }}
           body_path: release-notes.md
-          files: android/app/build/outputs/apk/release/app-release.apk
+          files: ${{ steps.apk.outputs.path }}

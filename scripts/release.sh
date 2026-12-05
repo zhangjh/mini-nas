@@ -8,12 +8,16 @@ Usage: $(basename "$0") <tag> [--force|-f]
 Create an annotated tag and push it to trigger the Release workflow.
 
 Arguments:
-  tag         Tag name (e.g. v0.1.0)
+  tag         Version (e.g. 1.0.6 or v1.0.6); the APK versionName follows it
   --force, -f Overwrite existing tag locally and remotely
 
 Examples:
-  $(basename "$0") v0.1.0
-  $(basename "$0") v0.2.0 --force
+  $(basename "$0") 1.0.6
+  $(basename "$0") v1.0.6 --force
+
+The pushed tag triggers the Release workflow, which derives versionName /
+versionCode from the tag. To build a specific version without tagging, run
+the Release workflow manually from the Actions page with a version input.
 EOF
   exit 0
 }
@@ -29,6 +33,17 @@ case "$2" in
   --force|-f) FORCE=true ;;
   --help|-h)  usage ;;
 esac
+
+# Normalise: "1.0.6" -> "v1.0.6". The Release workflow derives the APK
+# versionName from this tag (`v` is stripped), so the tag must be a plain
+# semantic version.
+TAG="${TAG#v}"
+TAG="v$TAG"
+
+if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+  echo "Error: invalid version '$1', expected something like v1.0.6"
+  exit 1
+fi
 
 if ! git rev-parse --git-dir > /dev/null 2>&1; then
   echo "Error: not in a git repository"
@@ -54,8 +69,11 @@ EOF
 ${EDITOR:-vi} "$TMPFILE"
 
 NOTES=$(cat "$TMPFILE")
-if [ -z "$NOTES" ]; then
-  echo "Error: release notes cannot be empty"
+# The template always contains a "# Release ..." heading, so judge emptiness
+# by the body only — otherwise the guard below never fires.
+BODY=$(printf '%s\n' "$NOTES" | grep -v '^[[:space:]]*#' || true)
+if [ -z "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
+  echo "Error: release notes cannot be empty (write at least one line)"
   rm -f "$TMPFILE"
   exit 1
 fi

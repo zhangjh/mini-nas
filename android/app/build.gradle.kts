@@ -5,6 +5,28 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+// ---------------------------------------------------------------------------
+// Version resolution
+// ---------------------------------------------------------------------------
+// CI passes -PappVersionName / -PappVersionCode derived from the release tag
+// (see .github/workflows/release.yml). Local builds fall back to the defaults
+// below, so `gradle assembleRelease` still works without any -P flags.
+val appVersionNameProp: String?
+    get() = (project.findProperty("appVersionName") as String?)?.trim()?.takeIf { it.isNotEmpty() }
+
+/** "1.0.6" / "v1.0.6" -> version code 10006. Pre-release suffixes are ignored. */
+fun String.toVersionCode(): Int {
+    val nums = substringBefore('-').removePrefix("v").split('.').map { it.trim().toIntOrNull() ?: 0 }
+    val major = nums.getOrElse(0) { 0 }
+    val minor = nums.getOrElse(1) { 0 }
+    val patch = nums.getOrElse(2) { 0 }
+    return major * 10000 + minor * 100 + patch
+}
+
+val appVersionName: String = appVersionNameProp?.removePrefix("v") ?: "1.0.5"
+val appVersionCode: Int = (project.findProperty("appVersionCode") as String?)?.trim()?.toIntOrNull()
+    ?: appVersionName.toVersionCode()
+
 android {
     namespace = "com.mininas.client"
     compileSdk = 34
@@ -13,8 +35,8 @@ android {
         applicationId = "com.mininas.client"
         minSdk = 24
         targetSdk = 34
-        versionCode = 104
-        versionName = "1.0.4"
+        versionCode = appVersionCode
+        versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
