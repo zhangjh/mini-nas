@@ -514,10 +514,14 @@ class SyncEngine(
                 else -> TaskProgress.Phase.DONE
             }
             bus.update(task.id) {
+                // Only a clean finish fills the bar. A cancelled or aborted run
+                // reports the real position instead of pretending it reached
+                // 100%, which the UI would otherwise show next to “已取消”.
+                val finishedAll = finalPhase == TaskProgress.Phase.DONE
                 it.copy(
                     phase = finalPhase,
-                    current = files.size,
-                    fileProgress = 1f,
+                    current = if (finishedAll) files.size else it.current,
+                    fileProgress = if (finishedAll) 1f else it.fileProgress,
                     message = abortedReason?.let { r -> "$r（成功 $succeeded，失败 $failed）" }
                         ?: buildString {
                             append("完成：成功 $succeeded，跳过 $skipped，失败 $failed")

@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
@@ -88,34 +90,40 @@ fun SyncScreen(
                 Text("暂无同步任务，点击右下角添加", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(padding),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
-            ) {
-                items(state.tasks, key = { it.id }) { task ->
-                    val p = progress[task.id]
-                    SyncTaskCard(
-                        task = task,
-                        progress = p,
-                        onCancel = { viewModel.cancelTask(task.id) },
-                        onStart = { viewModel.startTask(task) },
-                        onRemove = { viewModel.removeTask(task.id) },
-                    )
-                }
-                item {
-                    Spacer(Modifier.height(12.dp))
-                    Text("同步历史", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = 4.dp))
-                    Spacer(Modifier.height(4.dp))
-                    if (state.history.isEmpty()) {
-                        Text("暂无历史", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(8.dp))
-                    } else {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            TextButton(onClick = { viewModel.clearHistory() }) { Text("清空历史") }
-                        }
-                        state.history.take(50).forEach { h ->
-                            HistoryRow(h)
-                            HorizontalDivider()
+            val active = progress.values.filter {
+                it.phase == TaskProgress.Phase.SCANNING || it.phase == TaskProgress.Phase.UPLOADING
+            }
+            Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+                SyncOverview(active = active)
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
+                ) {
+                    items(state.tasks, key = { it.id }) { task ->
+                        val p = progress[task.id]
+                        SyncTaskCard(
+                            task = task,
+                            progress = p,
+                            onCancel = { viewModel.cancelTask(task.id) },
+                            onStart = { viewModel.startTask(task) },
+                            onRemove = { viewModel.removeTask(task.id) },
+                        )
+                    }
+                    item {
+                        Spacer(Modifier.height(12.dp))
+                        Text("同步历史", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = 4.dp))
+                        Spacer(Modifier.height(4.dp))
+                        if (state.history.isEmpty()) {
+                            Text("暂无历史", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(8.dp))
+                        } else {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                TextButton(onClick = { viewModel.clearHistory() }) { Text("清空历史") }
+                            }
+                            state.history.take(50).forEach { h ->
+                                HistoryRow(h)
+                                HorizontalDivider()
+                            }
                         }
                     }
                 }
@@ -146,6 +154,64 @@ fun SyncScreen(
             },
             onBack = { showPicker = false },
         )
+    }
+}
+
+/**
+ * Aggregate progress for every running task. Shown above the task list so the
+ * page itself has one always-visible, continuously moving bar instead of only
+ * per-task text percentages.
+ */
+@Composable
+private fun SyncOverview(active: List<TaskProgress>) {
+    if (active.isEmpty()) return
+    val totalFiles = active.sumOf { it.total }
+    val doneFiles = active.fold(0f) { acc, p -> acc + p.completedFiles }
+    val target = if (totalFiles > 0) (doneFiles / totalFiles).coerceIn(0f, 1f) else 0f
+    val animated by animateFloatAsState(
+        targetValue = target,
+        animationSpec = tween(durationMillis = 400),
+        label = "syncOverviewProgress",
+    )
+
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 12.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "正在同步 ${active.size} 个任务",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                if (totalFiles > 0) {
+                    Text(
+                        "${(target * 100).toInt()}%",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            if (totalFiles > 0) {
+                LinearProgressIndicator(
+                    progress = { animated },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (totalFiles > 0) {
+                    "已完成 ${doneFiles.toInt()} / $totalFiles 个文件"
+                } else {
+                    "正在扫描文件…"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+        }
     }
 }
 
@@ -194,8 +260,16 @@ private fun SyncTaskCard(
             progress?.let { p ->
                 Spacer(Modifier.height(8.dp))
                 if (p.total > 0) {
+                    // Include the in-flight file's byte progress so the bar
+                    // moves during a large upload instead of only stepping once
+                    // per completed file.
+                    val animated by animateFloatAsState(
+                        targetValue = p.fraction,
+                        animationSpec = tween(durationMillis = 300),
+                        label = "taskProgress_${task.id}",
+                    )
                     LinearProgressIndicator(
-                        progress = { p.current.toFloat() / p.total },
+                        progress = { animated },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 } else if (p.phase == TaskProgress.Phase.SCANNING) {
@@ -207,7 +281,8 @@ private fun SyncTaskCard(
                         TaskProgress.Phase.IDLE -> "未开始"
                         TaskProgress.Phase.SCANNING -> p.message.ifBlank { "扫描中…" }
                         TaskProgress.Phase.UPLOADING ->
-                            "上传 ${p.current}/${p.total} · ${p.currentFile} (${(p.fileProgress * 100).toInt()}%)" +
+                            "${(p.fraction * 100).toInt()}% · 上传 ${p.current}/${p.total} · ${p.currentFile}" +
+                                "（当前文件 ${(p.fileProgress * 100).toInt()}%）" +
                                 if (p.skipped > 0) " · 已跳过 ${p.skipped}" else ""
                         TaskProgress.Phase.DONE -> "完成：成功 ${p.succeeded}，跳过 ${p.skipped}，失败 ${p.failed}"
                         TaskProgress.Phase.FAILED -> "失败：${p.message}"
