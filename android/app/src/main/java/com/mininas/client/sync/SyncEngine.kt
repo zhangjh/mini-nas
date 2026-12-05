@@ -60,9 +60,11 @@ import java.util.UUID
  *
  * On the first run (watermark == 0, manifest empty), a single bulk
  * `GET /api/files/tree` request fetches all files already on the server.
- * Files with matching size are skipped and recorded in the manifest, so
- * subsequent runs skip them locally. This avoids redundant re-uploads when
- * the task is recreated or the app is upgraded, without per-file probing.
+ * Files whose name matches a remote file are skipped and recorded in the
+ * manifest, so subsequent runs skip them locally. Matching by file name
+ * (not full relative path) means a reinstall or cache wipe — which loses
+ * the local watermark and manifest — does not trigger a full re-upload,
+ * even if the picked source folder or directory layout changed.
  */
 class SyncEngine(
     private val app: MiniNasApp,
@@ -233,23 +235,25 @@ class SyncEngine(
 
         // On the first run (no watermark), the local manifest is empty.
         // Fetch the server-side file tree so we can skip files that already
-        // exist on the server with matching relative path + size — this
-        // avoids redundant re-uploads when the task is recreated or the app
-        // is upgraded. One bulk request instead of N per-file probes.
-        // The map key is the path relative to task.targetPath (includes
-        // filename + directory structure), so matching is path-exact + size.
-        val remoteFiles: Map<String, Long> = if (lastSyncAt == 0L) {
+        // exist in the target directory — this avoids redundant re-uploads
+        // after a reinstall or cache wipe, when the local watermark and
+        // manifest are gone. Matching is by file name only: the server-side
+        // directory structure or the picked source folder may differ from
+        // the previous run, so a path-exact comparison would miss files that
+        // are in fact already synced. One bulk request instead of N probes.
+        val remoteFileNames: Set<String> = if (lastSyncAt == 0L) {
             bus.update(task.id) { it.copy(message = "检查远端已同步文件…") }
             try {
-                val targetPrefix = task.targetPath.trimEnd('/') + "/"
                 app.fileRepo.listFileTree(task.targetPath)
-                    .filter { it.path.startsWith(targetPrefix) }
-                    .associate { it.path.removePrefix(targetPrefix) to it.size }
+                    .asSequence()
+                    .filter { !it.isDir }
+                    .map { it.name }
+                    .toSet()
             } catch (e: Exception) {
-                emptyMap()
+                emptySet()
             }
         } else {
-            emptyMap()
+            emptySet()
         }
 
         bus.update(task.id) {
@@ -315,8 +319,14 @@ class SyncEngine(
                     return@forEachIndexed
                 }
 
-                val remoteSize = remoteFiles[entry.relativePath]
-                if (remoteSize != null && remoteSize == entry.size) {
+                val fileName = entry.relativePath.substringAfterLast('/')
+
+                // First-run guard: the remote tree includes every file under
+                // the target directory, so an identical file name means this
+                // file is already synced — regardless of which local
+                // subdirectory it came from. We record it in the manifest so
+                // later incremental runs skip it even faster.
+                if (fileName in remoteFileNames) {
                     skipped++
                     retryQueue.remove(entry.relativePath)
                     manifest[entry.relativePath] = SyncedFileEntry(
@@ -332,7 +342,7 @@ class SyncEngine(
                             relativePath = entry.relativePath,
                             status = "skipped",
                             size = entry.size,
-                            message = "远端已存在",
+                            message = "远端已存在同名文件",
                         )
                     )
                     bus.update(task.id) { it.copy(skipped = skipped, fileProgress = 1f) }
@@ -370,7 +380,6 @@ class SyncEngine(
                 bus.update(task.id) {
                     it.copy(message = "上传 ${entry.relativePath}")
                 }
-                val fileName = entry.relativePath.substringAfterLast('/')
                 val result = runCatching {
                     withTimeout(SINGLE_UPLOAD_TIMEOUT_MS) {
                         app.fileRepo.uploadFile(
