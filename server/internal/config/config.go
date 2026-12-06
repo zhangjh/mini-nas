@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 type Config struct {
@@ -17,8 +18,34 @@ type Config struct {
 	JWTSecret string          `json:"jwt_secret"`
 	Dedup     DedupConfig     `json:"dedup"`
 	Thumbnail ThumbnailConfig `json:"thumbnail"`
+	Upload    UploadConfig    `json:"upload"`
 	AI        AIConfig        `json:"ai"`
 	HostRoot  string          `json:"-"` // 宿主机根目录在容器内的映射路径，通过环境变量 HOST_ROOT 设置
+}
+
+// UploadConfig 控制上传落盘时的持久化策略。
+type UploadConfig struct {
+	// FsyncBatchMS 是上传提交后的批量刷盘间隔（毫秒）。
+	//
+	// 默认 2000。早期实现每个文件写完立刻 fsync，同步大批文件时几乎全耗在
+	// 单文件刷盘上；现在改为按目录定时 syncfs 批量刷盘。
+	// 设为负数关闭批量刷盘，完全交给操作系统回写（吞吐最高，但断电可能丢失
+	// 最近上传的文件）。
+	FsyncBatchMS int `json:"fsync_batch_ms"`
+}
+
+// FsyncBatch 返回批量刷盘间隔。0 表示关闭。
+func (c *Config) FsyncBatch() time.Duration {
+	if c.Upload.FsyncBatchMS < 0 {
+		return 0
+	}
+	return time.Duration(c.Upload.FsyncBatchMS) * time.Millisecond
+}
+
+func (u *UploadConfig) applyDefaults() {
+	if u.FsyncBatchMS == 0 {
+		u.FsyncBatchMS = 2000
+	}
 }
 
 // DedupConfig 控制内容去重行为。
@@ -247,6 +274,7 @@ func Load(path string) (*Config, error) {
 	}
 
 	cfg.Dedup.applyDefaults()
+	cfg.Upload.applyDefaults()
 	cfg.AI.applyDefaults()
 
 	cfg.HostRoot = os.Getenv("HOST_ROOT")

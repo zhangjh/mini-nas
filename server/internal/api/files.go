@@ -114,35 +114,67 @@ func (h *FileHandler) Tree(w http.ResponseWriter, r *http.Request) {
 
 func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
-	if path == "" {
-		path = r.FormValue("path")
-	}
 
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	// 流式解析 multipart，把 file part 直接交给 StageFile，不再经过
+	// ParseMultipartForm 的临时文件。以前大文件会先被解析器落到 /tmp，
+	// 再从 /tmp 完整拷进目标盘，同一个文件写了两遍；超 32MB 才触发，
+	// 恰好是同步里最耗时的那批。MultipartReader 让字节只写一遍目标盘。
+	mr, err := r.MultipartReader()
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, model.APIResponse{
 			OK: false, Error: "invalid multipart form",
 		})
 		return
 	}
 
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, model.APIResponse{
-			OK: false, Error: "missing file field",
-		})
-		return
-	}
-	defer file.Close()
+	for {
+		part, perr := mr.NextPart()
+		if perr == io.EOF {
+			break
+		}
+		if perr != nil {
+			writeJSON(w, http.StatusBadRequest, model.APIResponse{
+				OK: false, Error: "invalid multipart form",
+			})
+			return
+		}
 
-	targetPath := vpath.Join(path, header.Filename)
+		switch part.FormName() {
+		case "path":
+			// 兼容把 path 放在表单字段里的老客户端；正常客户端走 query。
+			if path == "" {
+				if b, rerr := io.ReadAll(io.LimitReader(part, 64<<10)); rerr == nil {
+					path = string(b)
+				}
+			}
+			part.Close()
+		case "file":
+			filename := part.FileName()
+			targetPath := vpath.Join(path, filename)
 
-	// 先落临时文件并算出 MD5：去重判定需要完整内容指纹，只有读完全部
-	// 字节才能得到。暂存/提交分离避免了重复读取上传流。
-	stage, err := h.fileSvc.StageFile(targetPath, file)
-	if err != nil {
-		writeFileError(w, err)
-		return
+			// 先落临时文件并算出 MD5：去重判定需要完整内容指纹，只有读完
+			// 全部字节才能得到。暂存/提交分离避免了重复读取上传流。
+			stage, serr := h.fileSvc.StageFile(targetPath, part)
+			part.Close()
+			if serr != nil {
+				writeFileError(w, serr)
+				return
+			}
+			h.finishUpload(w, targetPath, filename, stage)
+			return
+		default:
+			io.Copy(io.Discard, part)
+			part.Close()
+		}
 	}
+
+	writeJSON(w, http.StatusBadRequest, model.APIResponse{
+		OK: false, Error: "missing file field",
+	})
+}
+
+// finishUpload 处理已暂存的文件：内容去重、提交落盘并返回结果。
+func (h *FileHandler) finishUpload(w http.ResponseWriter, targetPath, filename string, stage *service.PendingWrite) {
 	defer stage.Discard()
 
 	// 内容去重：仅在目标路径原本不存在时生效。覆盖同名文件属于正常重传，
@@ -160,7 +192,7 @@ func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 				Data: map[string]interface{}{
 					"size":         stage.Size,
 					"path":         targetPath,
-					"name":         header.Filename,
+					"name":         filename,
 					"md5":          stage.MD5,
 					"duplicate":    true,
 					"duplicate_of": existing,
@@ -186,7 +218,7 @@ func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		Data: map[string]interface{}{
 			"size":      stage.Size,
 			"path":      targetPath,
-			"name":      header.Filename,
+			"name":      filename,
 			"md5":       stage.MD5,
 			"duplicate": false,
 		},

@@ -59,10 +59,29 @@ type FileService struct {
 	skipIndex SkipIndex
 	// writeHook 在文件落盘后回调（语义索引的自动增量触发）。
 	writeHook func(virtualPath string)
+	// syncer 把「每文件 fsync」改为「按目录批量 syncfs」。
+	syncer *writeSyncer
 }
 
 func NewFileService(mountSvc *MountService, hostRoot string) *FileService {
-	return &FileService{mountSvc: mountSvc, hostRoot: hostRoot}
+	return &FileService{
+		mountSvc: mountSvc,
+		hostRoot: hostRoot,
+		syncer:   newWriteSyncer(defaultFsyncBatch),
+	}
+}
+
+// SetFsyncBatch 设置上传提交后的批量刷盘间隔。
+//
+// d <= 0 表示关闭批量刷盘，完全交给操作系统回写（吞吐最高，但断电可能丢失
+// 最近上传的文件）。默认 2s，见 defaultFsyncBatch。
+func (s *FileService) SetFsyncBatch(d time.Duration) {
+	s.syncer.setDelay(d)
+}
+
+// Close 停掉批量刷盘定时器，并把尚未刷盘的目录同步落盘。
+func (s *FileService) Close() {
+	s.syncer.close()
 }
 
 // SetSkipIndex 注入去重跳过记录的查询能力。未注入时 ListTree 只返回真实文件。
@@ -614,16 +633,13 @@ func (s *FileService) StageFile(virtualPath string, reader io.Reader) (*PendingW
 
 	digest := md5.New()
 	written, copyErr := io.Copy(io.MultiWriter(f, digest), reader)
-	syncErr := f.Sync()
+	// 不在这里 f.Sync()：逐文件强制刷盘是同步任务的主要瓶颈。内容提交
+	// （rename）后由 syncer 按目录批量 syncfs，见 PendingWrite.Commit。
 	closeErr := f.Close()
 
 	if copyErr != nil {
 		os.Remove(tmpPath)
 		return nil, copyErr
-	}
-	if syncErr != nil {
-		os.Remove(tmpPath)
-		return nil, syncErr
 	}
 	if closeErr != nil {
 		os.Remove(tmpPath)
@@ -650,6 +666,8 @@ func (p *PendingWrite) Commit() error {
 		return err
 	}
 	p.tmpPath = ""
+	// 登记目标目录，由后台按批 syncfs，避免每个文件各自阻塞一次刷盘。
+	p.svc.syncer.mark(filepath.Dir(p.absPath))
 	p.svc.notifyWrite(p.virtualPath)
 	return nil
 }

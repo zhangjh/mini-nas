@@ -74,6 +74,8 @@ func main() {
 	userSvc := service.NewUserService(cfg.DBPath())
 
 	fileSvc := service.NewFileService(mountSvc, cfg.HostRoot)
+	fileSvc.SetFsyncBatch(cfg.FsyncBatch())
+	defer fileSvc.Close()
 	thumbSvc := service.NewThumbnailService(cfg.ThumbCacheDir())
 	thumbSvc.MaxSize = cfg.Thumbnail.MaxSize
 	thumbSvc.Quality = cfg.Thumbnail.JPEGQuality
