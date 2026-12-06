@@ -58,13 +58,15 @@ import java.util.UUID
  * modified since the last successful sync, so every upload is useful work.
  * The server's `WriteFile` creates intermediate directories itself (MkdirAll).
  *
- * On the first run (watermark == 0, manifest empty), a single bulk
- * `GET /api/files/tree` request fetches all files already on the server.
- * Files whose name matches a remote file are skipped and recorded in the
- * manifest, so subsequent runs skip them locally. Matching by file name
- * (not full relative path) means a reinstall or cache wipe — which loses
- * the local watermark and manifest — does not trigger a full re-upload,
- * even if the picked source folder or directory layout changed.
+ * Before the upload phase, the collected list is pre-filtered: files that
+ * are unchanged per the local manifest, or (on the first run) whose name
+ * matches a file in the server-side tree, are removed entirely. They never
+ * enter the upload loop, the total count, or per-file progress. On the
+ * first run (watermark == 0, manifest empty), a single bulk
+ * `GET /api/files/tree` request provides the remote names. Matching by file
+ * name (not full relative path) means a reinstall or cache wipe — which
+ * loses the local watermark and manifest — does not trigger a full
+ * re-upload, even if the picked source folder or layout changed.
  */
 class SyncEngine(
     private val app: MiniNasApp,
@@ -161,7 +163,7 @@ class SyncEngine(
             )
         }
 
-        val files = mutableListOf<DocEntry>()
+        var files = mutableListOf<DocEntry>()
         val maxLastModified: Long
         try {
             maxLastModified = if (task.mediaRoot != null) {
@@ -210,37 +212,21 @@ class SyncEngine(
             }
         }
 
-        if (files.isEmpty()) {
-            // No new/modified files. Advance the watermark so the next run
-            // can skip the same old files, but only if we actually saw any
-            // files (maxLastModified > 0) and didn't already have one.
-            if (lastSyncAt == 0L && maxLastModified > 0) {
-                app.syncStore.saveLastSyncAt(task.syncKey, maxLastModified)
-            }
-            bus.update(task.id) {
-                it.copy(
-                    phase = TaskProgress.Phase.DONE,
-                    total = 0,
-                    current = 0,
-                    message = if (lastSyncAt > 0) "无新文件需要同步" else "目录为空",
-                )
-            }
-            return
-        }
-
-        // Load the manifest after scanning. It's only needed for the
-        // upload-skip fallback (e.g. files re-collected after a failed run
-        // whose watermark wasn't advanced), not for collect() itself.
+        // Load the manifest and the remote file names BEFORE the upload
+        // phase, so files that already exist are excluded from the task
+        // entirely — they never enter the upload loop, the total count, or
+        // the per-file progress.
         val manifest = app.syncStore.getSyncedFiles(task.syncKey).toMutableMap()
 
         // On the first run (no watermark), the local manifest is empty.
-        // Fetch the server-side file tree so we can skip files that already
-        // exist in the target directory — this avoids redundant re-uploads
-        // after a reinstall or cache wipe, when the local watermark and
-        // manifest are gone. Matching is by file name only: the server-side
-        // directory structure or the picked source folder may differ from
-        // the previous run, so a path-exact comparison would miss files that
-        // are in fact already synced. One bulk request instead of N probes.
+        // Fetch the server-side file tree so we can exclude files that
+        // already exist in the target directory — this avoids redundant
+        // re-uploads after a reinstall or cache wipe, when the local
+        // watermark and manifest are gone. Matching is by file name only:
+        // the server-side directory structure or the picked source folder
+        // may differ from the previous run, so a path-exact comparison
+        // would miss files that are in fact already synced. One bulk
+        // request instead of N per-file probes.
         val remoteFileNames: Set<String> = if (lastSyncAt == 0L) {
             bus.update(task.id) { it.copy(message = "检查远端已同步文件…") }
             try {
@@ -256,6 +242,73 @@ class SyncEngine(
             emptySet()
         }
 
+        val history = mutableListOf<SyncHistoryEntry>()
+        var preSkipped = 0
+
+        // Pre-filter the collected list: drop every entry that is already
+        // synced (unchanged per the local manifest, or present on the server
+        // by name on the first run). The upload loop below therefore only
+        // ever sees genuinely new/modified files.
+        files = files.filterNot { entry ->
+            val local = manifest[entry.relativePath]
+            val localUpToDate = local != null &&
+                local.size == entry.size &&
+                (entry.lastModified == 0L || local.lastModified == entry.lastModified)
+            val fileName = entry.relativePath.substringAfterLast('/')
+            val onRemote = fileName in remoteFileNames
+            if (!localUpToDate && !onRemote) return@filterNot false
+
+            preSkipped++
+            retryQueue.remove(entry.relativePath)
+            if (onRemote && !localUpToDate) {
+                manifest[entry.relativePath] = SyncedFileEntry(
+                    relativePath = entry.relativePath,
+                    size = entry.size,
+                    lastModified = entry.lastModified,
+                    syncedAt = System.currentTimeMillis(),
+                )
+            }
+            history.add(
+                SyncHistoryEntry(
+                    id = UUID.randomUUID().toString(),
+                    taskId = task.id,
+                    relativePath = entry.relativePath,
+                    status = "skipped",
+                    size = entry.size,
+                    message = if (onRemote) "远端已存在同名文件" else "本地已同步，未修改",
+                )
+            )
+            true
+        }.toMutableList()
+
+        if (files.isEmpty()) {
+            // Everything collected is already synced. Persist the manifest
+            // (remote hits were just recorded) and advance the watermark so
+            // the next run stays a no-op.
+            withContext(NonCancellable) {
+                app.syncStore.saveSyncedFiles(task.syncKey, manifest.values.toList())
+                app.syncStore.appendHistory(history)
+                app.syncStore.savePending(task.syncKey, retryQueue.values.toList())
+                if (maxLastModified > 0) {
+                    app.syncStore.saveLastSyncAt(task.syncKey, maxLastModified)
+                }
+            }
+            bus.update(task.id) {
+                it.copy(
+                    phase = TaskProgress.Phase.DONE,
+                    total = 0,
+                    current = 0,
+                    skipped = preSkipped,
+                    message = when {
+                        preSkipped > 0 -> "无新文件需要同步（已排除 $preSkipped 个已存在文件）"
+                        lastSyncAt > 0 -> "无新文件需要同步"
+                        else -> "目录为空"
+                    },
+                )
+            }
+            return
+        }
+
         bus.update(task.id) {
             it.copy(
                 phase = TaskProgress.Phase.UPLOADING,
@@ -263,15 +316,12 @@ class SyncEngine(
                 current = 0,
                 succeeded = 0,
                 failed = 0,
-                skipped = 0,
+                skipped = preSkipped,
                 message = if (retryQueue.isEmpty()) "开始上传" else "开始上传（含 ${retryQueue.size} 个待重试）",
             )
         }
-
-        val history = mutableListOf<SyncHistoryEntry>()
         var succeeded = 0
         var failed = 0
-        var skipped = 0
         // Set when the session is gone. Once set, every remaining file is left
         // untouched: continuing would fire one 401 per file, and the rest of
         // the run could not succeed anyway.
@@ -298,83 +348,7 @@ class SyncEngine(
                     )
                 }
 
-                val local = manifest[entry.relativePath]
-                if (local != null &&
-                    local.size == entry.size &&
-                    (entry.lastModified == 0L || local.lastModified == entry.lastModified)
-                ) {
-                    skipped++
-                    retryQueue.remove(entry.relativePath)
-                    history.add(
-                        SyncHistoryEntry(
-                            id = UUID.randomUUID().toString(),
-                            taskId = task.id,
-                            relativePath = entry.relativePath,
-                            status = "skipped",
-                            size = entry.size,
-                            message = "本地已同步，未修改",
-                        )
-                    )
-                    bus.update(task.id) { it.copy(skipped = skipped, fileProgress = 1f) }
-                    return@forEachIndexed
-                }
-
                 val fileName = entry.relativePath.substringAfterLast('/')
-
-                // First-run guard: the remote tree includes every file under
-                // the target directory, so an identical file name means this
-                // file is already synced — regardless of which local
-                // subdirectory it came from. We record it in the manifest so
-                // later incremental runs skip it even faster.
-                if (fileName in remoteFileNames) {
-                    skipped++
-                    retryQueue.remove(entry.relativePath)
-                    manifest[entry.relativePath] = SyncedFileEntry(
-                        relativePath = entry.relativePath,
-                        size = entry.size,
-                        lastModified = entry.lastModified,
-                        syncedAt = System.currentTimeMillis(),
-                    )
-                    history.add(
-                        SyncHistoryEntry(
-                            id = UUID.randomUUID().toString(),
-                            taskId = task.id,
-                            relativePath = entry.relativePath,
-                            status = "skipped",
-                            size = entry.size,
-                            message = "远端已存在同名文件",
-                        )
-                    )
-                    bus.update(task.id) { it.copy(skipped = skipped, fileProgress = 1f) }
-                    return@forEachIndexed
-                }
-
-                val targetFilePath = PathUtil.join(task.targetPath, entry.relativePath)
-                val remoteFile = runCatching {
-                    app.fileRepo.getFileInfoOrNull(targetFilePath)
-                }.getOrNull()
-                if (remoteFile != null && remoteFile.size == entry.size) {
-                    skipped++
-                    retryQueue.remove(entry.relativePath)
-                    manifest[entry.relativePath] = SyncedFileEntry(
-                        relativePath = entry.relativePath,
-                        size = entry.size,
-                        lastModified = entry.lastModified,
-                        syncedAt = System.currentTimeMillis(),
-                    )
-                    history.add(
-                        SyncHistoryEntry(
-                            id = UUID.randomUUID().toString(),
-                            taskId = task.id,
-                            relativePath = entry.relativePath,
-                            status = "skipped",
-                            size = entry.size,
-                            message = "远端已存在（运行时检测）",
-                        )
-                    )
-                    bus.update(task.id) { it.copy(skipped = skipped, fileProgress = 1f) }
-                    return@forEachIndexed
-                }
 
                 val targetDir = PathUtil.join(task.targetPath, entry.relativeParent)
                 bus.update(task.id) {
@@ -524,7 +498,7 @@ class SyncEngine(
                     fileProgress = if (finishedAll) 1f else it.fileProgress,
                     message = abortedReason?.let { r -> "$r（成功 $succeeded，失败 $failed）" }
                         ?: buildString {
-                            append("完成：成功 $succeeded，跳过 $skipped，失败 $failed")
+                            append("完成：成功 $succeeded，已存在跳过 $preSkipped，失败 $failed")
                             if (retryQueue.isNotEmpty()) append("，待重试 ${retryQueue.size}")
                         },
                 )
