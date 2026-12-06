@@ -35,6 +35,7 @@ class SettingsStore(private val context: Context) {
     private val keyToken = stringPreferencesKey("token")
     private val keyUsername = stringPreferencesKey("username")
     private val keyWifiOnly = booleanPreferencesKey("wifi_only")
+    private val keyLanOnly = booleanPreferencesKey("lan_only")
     private val keyAutoSync = booleanPreferencesKey("auto_sync")
 
     // ---- in-memory caches (written from DataStore reads/writes) ----
@@ -47,6 +48,11 @@ class SettingsStore(private val context: Context) {
     val token: Flow<String?> = context.settingsDataStore.data.map { it[keyToken] }
     val username: Flow<String> = context.settingsDataStore.data.map { it[keyUsername] ?: "" }
     val wifiOnly: Flow<Boolean> = context.settingsDataStore.data.map { it[keyWifiOnly] ?: true }
+    /**
+     * 仅在局域网下同步。开启后要求 [lanUrl] 可达且正在被使用，否则同步暂停，
+     * 绝不悄悄退回公网地址（公网隧道通常慢一两个数量级）。
+     */
+    val lanOnly: Flow<Boolean> = context.settingsDataStore.data.map { it[keyLanOnly] ?: false }
     val autoSync: Flow<Boolean> = context.settingsDataStore.data.map { it[keyAutoSync] ?: false }
 
     init {
@@ -110,6 +116,10 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setWifiOnly(v: Boolean) {
         context.settingsDataStore.edit { it[keyWifiOnly] = v }
+    }
+
+    suspend fun setLanOnly(v: Boolean) {
+        context.settingsDataStore.edit { it[keyLanOnly] = v }
     }
 
     suspend fun setAutoSync(v: Boolean) {

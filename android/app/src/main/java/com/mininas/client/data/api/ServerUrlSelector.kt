@@ -80,6 +80,19 @@ class ServerUrlSelector(
      */
     fun currentSync(): String = _effectiveUrl.value
 
+    /**
+     * True when requests are currently going to the configured LAN address.
+     *
+     * Used by the sync engine for "LAN only" mode: the public address is
+     * reachable from anywhere but can be orders of magnitude slower, so a run
+     * must not fall back to it silently. Reads only the cached decision — a
+     * fresh probe is [current] / [refresh]'s job.
+     */
+    fun isLanActive(): Boolean {
+        val lan = ApiProvider.normalize(settings.lanUrlSync())
+        return lan.isNotBlank() && _effectiveUrl.value == lan
+    }
+
     fun lanUrlSync(): String = settings.lanUrlSync()
 
     fun publicUrlSync(): String = settings.serverUrlSync()

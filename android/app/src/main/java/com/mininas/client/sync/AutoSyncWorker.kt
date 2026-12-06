@@ -49,6 +49,13 @@ class AutoSyncWorker(
         // the effective URL changes.
         runCatching { app.urlSelector.refresh() }
 
+        // LAN-only mode: without the LAN route the engine would only pause
+        // immediately, keeping the foreground service (and its wake lock)
+        // alive for nothing. Skip this cycle; the next one re-probes.
+        if (app.settings.lanOnly.first() && !app.urlSelector.isLanActive()) {
+            return Result.success()
+        }
+
         // Keep the process alive with a foreground notification while
         // uploading. SyncService stops itself once no task is active.
         SyncService.start(applicationContext)

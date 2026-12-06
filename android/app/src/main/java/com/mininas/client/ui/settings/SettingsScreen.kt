@@ -56,6 +56,7 @@ fun SettingsScreen(
     val lanUrl by app.settings.lanUrl.collectAsState(initial = "")
     val username by app.settings.username.collectAsState(initial = "")
     val wifiOnly by app.settings.wifiOnly.collectAsState(initial = true)
+    val lanOnly by app.settings.lanOnly.collectAsState(initial = false)
     val autoSync by app.settings.autoSync.collectAsState(initial = false)
 
     var editingUrl by remember { mutableStateOf(false) }
@@ -135,6 +136,17 @@ fun SettingsScreen(
                         subtitle = "移动网络下不自动同步",
                         checked = wifiOnly,
                         onChange = { v -> scope.launch { app.settings.setWifiOnly(v) } },
+                    )
+                    SwitchRow(
+                        title = "仅在局域网同步",
+                        subtitle = if (lanUrl.isBlank()) {
+                            "请先配置内网地址"
+                        } else {
+                            "只连内网时上传，离开该网络自动暂停（公网很慢）"
+                        },
+                        checked = lanOnly,
+                        enabled = lanUrl.isNotBlank(),
+                        onChange = { v -> scope.launch { app.settings.setLanOnly(v) } },
                     )
                     SwitchRow(
                         title = "自动同步",
@@ -229,6 +241,7 @@ private fun SwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onChange: (Boolean) -> Unit,
 ) {
     Row(
@@ -236,9 +249,14 @@ private fun SwitchRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked = checked, onCheckedChange = onChange)
+        Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
     }
 }

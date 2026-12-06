@@ -34,6 +34,13 @@ class FileRepository(
 
     private val api get() = apiProvider.current
 
+    /**
+     * Uploads use the loose-timeout client (see [ApiProvider.upload]): the
+     * generic 60s response timeout used to abort every multi-megabyte file on
+     * a slow link.
+     */
+    private val uploadApi get() = apiProvider.upload
+
     suspend fun listFiles(
         path: String? = null,
         page: Int? = null,
@@ -76,7 +83,7 @@ class FileRepository(
         val rawBody = RequestBody.create(mediaType, file)
         val body = if (onProgress != null) ProgressRequestBody(rawBody, onProgress) else rawBody
         val part = MultipartBody.Part.createFormData("file", file.name, body)
-        api.uploadFile(path, part).unwrap()
+        uploadApi.uploadFile(path, part).unwrap()
     }
 
     /**
@@ -96,7 +103,7 @@ class FileRepository(
         val rawBody = InputStreamRequestBody(contentResolver, uri, size, mediaType)
         val body = if (onProgress != null) ProgressRequestBody(rawBody, onProgress) else rawBody
         val part = MultipartBody.Part.createFormData("file", fileName, body)
-        api.uploadFile(path, part).unwrap()
+        uploadApi.uploadFile(path, part).unwrap()
     }
 
     suspend fun mkdir(path: String) {

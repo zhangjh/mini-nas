@@ -93,9 +93,10 @@ class MiniNasApp : Application() {
         // re-emits on every subsequent change, so the schedule stays in sync
         // with the user's settings.
         appScope.launch {
-            settings.autoSync.combine(settings.wifiOnly) { _, _ -> Unit }.collect {
-                SyncScheduler.schedule(this@MiniNasApp)
-            }
+            settings.autoSync
+                .combine(settings.wifiOnly) { _, _ -> Unit }
+                .combine(settings.lanOnly) { _, _ -> Unit }
+                .collect { SyncScheduler.schedule(this@MiniNasApp) }
         }
 
         // Listen for network changes (Wi-Fi ↔ cellular, reconnect) so the

@@ -44,12 +44,39 @@ class ApiProvider(
         })
         .build()
 
+    /**
+     * Uploads get their own client with far looser timeouts.
+     *
+     * The generic client's 60s readTimeout applies to the response *after* a
+     * request body has been written. For a multi-megabyte file on a slow link
+     * (the NAS is also reachable over a public tunnel) the response can take
+     * minutes, so every large upload died with SocketTimeoutException before
+     * the server could answer — 60s was shorter than the transfer itself.
+     *
+     * The real per-file cap is enforced by the caller
+     * ([com.mininas.client.sync.SyncEngine]) with a size-aware withTimeout, so
+     * these values only need to be generous enough not to fire first.
+     */
+    private val uploadOkHttp: OkHttpClient = okHttp.newBuilder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(UPLOAD_TIMEOUT_MINUTES, TimeUnit.MINUTES)
+        .writeTimeout(UPLOAD_TIMEOUT_MINUTES, TimeUnit.MINUTES)
+        .build()
+
     fun setFallbackInterceptor(urlSelector: ServerUrlSelector) {
         fallbackInterceptor = FallbackInterceptor(urlSelector, this)
+        // The services were already built before this call (MiniNasApp creates
+        // the provider first), so rebuild both clients to pick it up.
+        if (currentNormalizedUrl.isNotBlank()) updateBaseUrl(currentNormalizedUrl, force = true)
     }
 
     @Volatile
-    var current: ApiService = build("http://localhost:8080/")
+    var current: ApiService = build("http://localhost:8080/", okHttp)
+        private set
+
+    /** Same API surface, but backed by the loose-timeout upload client. */
+    @Volatile
+    var upload: ApiService = build("http://localhost:8080/", uploadOkHttp)
         private set
 
     /**
@@ -60,24 +87,25 @@ class ApiProvider(
     private var currentNormalizedUrl: String = ""
 
     /**
-     * Rebuilds the Retrofit service against a new base URL. Safe to call from
+     * Rebuilds the Retrofit services against a new base URL. Safe to call from
      * the main thread; existing in-flight requests keep using the old client.
      *
      * No-op when [rawUrl] normalizes to the same value already in use — this
      * is important because [com.mininas.client.data.api.ServerUrlSelector]
      * emits its effective URL as a flow that may re-emit the same value.
      */
-    fun updateBaseUrl(rawUrl: String) {
+    fun updateBaseUrl(rawUrl: String, force: Boolean = false) {
         val normalized = normalize(rawUrl)
         if (normalized.isBlank()) return
-        if (normalized == currentNormalizedUrl) return
-        current = build(normalized)
+        if (!force && normalized == currentNormalizedUrl) return
+        current = build(normalized, okHttp)
+        upload = build(normalized, uploadOkHttp)
         currentNormalizedUrl = normalized
     }
 
-    private fun build(baseUrl: String): ApiService {
+    private fun build(baseUrl: String, baseClient: OkHttpClient): ApiService {
         val url = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
-        val clientBuilder = okHttp.newBuilder()
+        val clientBuilder = baseClient.newBuilder()
         fallbackInterceptor?.let { clientBuilder.addInterceptor(it) }
         return Retrofit.Builder()
             .baseUrl(url)
@@ -88,6 +116,8 @@ class ApiProvider(
     }
 
     companion object {
+        /** Uploads may need this long before the server answers (see [uploadOkHttp]). */
+        private const val UPLOAD_TIMEOUT_MINUTES = 10L
         /**
          * Normalizes user-entered server URLs:
          * - defaults to `http://` when no scheme is present

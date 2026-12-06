@@ -31,8 +31,18 @@ class SyncService : LifecycleService() {
 
     private var wakeLock: PowerManager.WakeLock? = null
 
+    /**
+     * Last text pushed into the notification. The engine emits progress on
+     * every visible step of every in-flight file (three at a time), and each
+     * emission used to be a full NotificationManager.notify() cross-process
+     * call — hundreds per file on MIUI. Only repost when the visible text
+     * actually changes, i.e. when a file starts/finishes or the phase changes.
+     */
+    private var lastNotifiedText: String? = null
+
     override fun onCreate() {
         super.onCreate()
+        lastNotifiedText = "准备同步…"
         startForeground(NOTIF_ID, buildNotification("准备同步…"))
         acquireWakeLock()
         val app = (application as MiniNasApp)
@@ -71,7 +81,10 @@ class SyncService : LifecycleService() {
                     "${t.current}/${t.total} · ${t.currentFile}"
                 }
                 val mgr = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
-                mgr.notify(NOTIF_ID, buildNotification(msg))
+                if (msg != lastNotifiedText) {
+                    lastNotifiedText = msg
+                    mgr.notify(NOTIF_ID, buildNotification(msg))
+                }
             }
         }
     }

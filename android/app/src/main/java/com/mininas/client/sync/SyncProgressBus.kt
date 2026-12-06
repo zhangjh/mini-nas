@@ -24,22 +24,25 @@ data class TaskProgress(
     enum class Phase { IDLE, SCANNING, UPLOADING, PAUSED, DONE, FAILED, CANCELLED }
 
     /**
-     * Continuous 0..1 progress for the whole run, including the file that is
-     * currently in flight. [current] is incremented *before* a file starts, so
-     * `current - 1` counts finished files and [fileProgress] adds the partial
-     * progress of the one being uploaded. Without this the progress bar only
-     * jumped once per finished file, which looked frozen on large uploads.
+     * Continuous 0..1 progress for the whole run.
+     *
+     * [current] counts *finished* files (success or failure) — it is bumped
+     * only after a file's outcome is known, so the bar never claims progress
+     * that did not happen. [fileProgress] carries the summed fraction of the
+     * files currently in flight (0..concurrency), which keeps the bar moving
+     * during a large upload without making it jump backwards when the
+     * parallel workers finish out of order.
      */
     val fraction: Float
         get() {
             if (total <= 0) return 0f
-            val finished = (current - 1).coerceAtLeast(0) + fileProgress.coerceIn(0f, 1f)
-            return (finished / total).coerceIn(0f, 1f)
+            val done = current + fileProgress.coerceAtLeast(0f)
+            return (done / total).coerceIn(0f, 1f)
         }
 
     /** Number of files represented by [fraction] — used for aggregate headers. */
     val completedFiles: Float
-        get() = (current - 1).coerceAtLeast(0) + fileProgress.coerceIn(0f, 1f)
+        get() = current + fileProgress.coerceAtLeast(0f)
 }
 
 class SyncProgressBus {

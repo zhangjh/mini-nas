@@ -263,9 +263,8 @@ private fun SyncTaskCard(
             progress?.let { p ->
                 Spacer(Modifier.height(8.dp))
                 if (p.total > 0) {
-                    // Include the in-flight file's byte progress so the bar
-                    // moves during a large upload instead of only stepping once
-                    // per completed file.
+                    // fraction 已包含在飞文件的字节进度（见 TaskProgress），
+                    // 所以大文件上传期间进度条也是连续前进的。
                     val animated by animateFloatAsState(
                         targetValue = p.fraction,
                         animationSpec = tween(durationMillis = 300),
@@ -283,10 +282,12 @@ private fun SyncTaskCard(
                     when (p.phase) {
                         TaskProgress.Phase.IDLE -> "未开始"
                         TaskProgress.Phase.SCANNING -> p.message.ifBlank { "扫描中…" }
-                        TaskProgress.Phase.UPLOADING ->
-                            "${(p.fraction * 100).toInt()}% · 上传 ${p.current}/${p.total} · ${p.currentFile}" +
-                                "（当前文件 ${(p.fileProgress * 100).toInt()}%）" +
-                                if (p.skipped > 0) " · 已跳过 ${p.skipped}" else ""
+                        TaskProgress.Phase.UPLOADING -> buildString {
+                            append("${(p.fraction * 100).toInt()}% · 已处理 ${p.current}/${p.total}")
+                            append("（成功 ${p.succeeded} / 失败 ${p.failed}）")
+                            if (p.skipped > 0) append(" · 已跳过 ${p.skipped}")
+                            if (p.currentFile.isNotBlank()) append(" · ${p.currentFile}")
+                        }
                         TaskProgress.Phase.PAUSED -> p.message.ifBlank { "同步已暂停，等待网络恢复…" }
                         TaskProgress.Phase.DONE -> "完成：成功 ${p.succeeded}，跳过 ${p.skipped}，失败 ${p.failed}"
                         TaskProgress.Phase.FAILED -> "失败：${p.message}"
