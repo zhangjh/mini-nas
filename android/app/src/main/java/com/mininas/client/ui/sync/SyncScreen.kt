@@ -91,7 +91,9 @@ fun SyncScreen(
             }
         } else {
             val active = progress.values.filter {
-                it.phase == TaskProgress.Phase.SCANNING || it.phase == TaskProgress.Phase.UPLOADING
+                it.phase == TaskProgress.Phase.SCANNING ||
+                    it.phase == TaskProgress.Phase.UPLOADING ||
+                    it.phase == TaskProgress.Phase.PAUSED
             }
             Column(modifier = Modifier.fillMaxSize().padding(padding)) {
                 SyncOverview(active = active)
@@ -245,7 +247,8 @@ private fun SyncTaskCard(
                     )
                 }
                 val running = progress?.phase == TaskProgress.Phase.UPLOADING ||
-                    progress?.phase == TaskProgress.Phase.SCANNING
+                    progress?.phase == TaskProgress.Phase.SCANNING ||
+                    progress?.phase == TaskProgress.Phase.PAUSED
                 IconButton(onClick = if (running) onCancel else onStart) {
                     Icon(
                         if (running) Icons.Filled.Stop else Icons.Filled.PlayArrow,
@@ -272,7 +275,7 @@ private fun SyncTaskCard(
                         progress = { animated },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                } else if (p.phase == TaskProgress.Phase.SCANNING) {
+                } else if (p.phase == TaskProgress.Phase.SCANNING || p.phase == TaskProgress.Phase.PAUSED) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
                 Spacer(Modifier.height(4.dp))
@@ -284,6 +287,7 @@ private fun SyncTaskCard(
                             "${(p.fraction * 100).toInt()}% · 上传 ${p.current}/${p.total} · ${p.currentFile}" +
                                 "（当前文件 ${(p.fileProgress * 100).toInt()}%）" +
                                 if (p.skipped > 0) " · 已跳过 ${p.skipped}" else ""
+                        TaskProgress.Phase.PAUSED -> p.message.ifBlank { "同步已暂停，等待网络恢复…" }
                         TaskProgress.Phase.DONE -> "完成：成功 ${p.succeeded}，跳过 ${p.skipped}，失败 ${p.failed}"
                         TaskProgress.Phase.FAILED -> "失败：${p.message}"
                         TaskProgress.Phase.CANCELLED -> "已取消"

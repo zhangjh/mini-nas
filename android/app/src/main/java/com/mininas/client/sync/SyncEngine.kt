@@ -20,9 +20,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -147,8 +150,30 @@ class SyncEngine(
     }
 
     private suspend fun runSync(task: SyncTaskDef, runId: String) {
+        // Enforce the "WiFi only" setting at run time, not just when the
+        // periodic worker is scheduled: a run that started on Wi-Fi used to
+        // keep uploading after the Wi-Fi link dropped, silently falling back
+        // to the user's mobile data.
+        val wifiOnly = runCatching { app.settings.wifiOnly.first() }.getOrDefault(true)
+        val network = SyncNetworkMonitor(app, wifiOnly)
+        network.start()
+        try {
+            runSyncInternal(task, runId, network)
+        } finally {
+            network.stop()
+        }
+    }
+
+    private suspend fun runSyncInternal(
+        task: SyncTaskDef,
+        runId: String,
+        network: SyncNetworkMonitor,
+    ) {
         val bus = app.syncProgress
         val lastSyncAt = app.syncStore.getLastSyncAt(task.syncKey)
+
+        // Do not even probe the server while the required network is gone.
+        awaitNetwork(task.id, network)
 
         // Ensure the effective URL is fresh before any network call. This
         // covers manually-triggered syncs (which don't go through
@@ -227,6 +252,10 @@ class SyncEngine(
         // may differ from the previous run, so a path-exact comparison
         // would miss files that are in fact already synced. One bulk
         // request instead of N per-file probes.
+        // A fresh run performs one remote request here, so make sure the
+        // network is still usable before firing it.
+        awaitNetwork(task.id, network)
+
         val remoteFileNames: Set<String> = if (lastSyncAt == 0L) {
             bus.update(task.id) { it.copy(message = "检查远端已同步文件…") }
             try {
@@ -328,117 +357,128 @@ class SyncEngine(
         var abortedReason: String? = null
 
         try {
-            files.forEachIndexed { idx, entry ->
-                if (abortedReason != null) return@forEachIndexed
+            var index = 0
+            while (index < files.size) {
+                if (abortedReason != null) break
+                val entry = files[index]
                 val cur = bus.get(task.id)
                 if (cur?.phase == TaskProgress.Phase.CANCELLED) {
                     abortedReason = CANCELLED_MESSAGE
-                    return@forEachIndexed
+                    break
                 }
                 if (app.settings.tokenSync().isNullOrBlank()) {
                     abortedReason = AUTH_EXPIRED_MESSAGE
-                    return@forEachIndexed
+                    break
                 }
+
+                // Pause before starting the next file. While the required
+                // network is gone this suspends without opening a socket, so
+                // no bytes are sent over cellular.
+                awaitNetwork(task.id, network)
+
                 bus.update(task.id) {
                     it.copy(
-                        current = idx + 1,
+                        current = index + 1,
                         currentFile = entry.relativePath,
                         fileProgress = 0f,
-                        message = "检查 ${entry.relativePath}",
+                        message = "上传 ${entry.relativePath}",
                     )
                 }
 
                 val fileName = entry.relativePath.substringAfterLast('/')
-
                 val targetDir = PathUtil.join(task.targetPath, entry.relativeParent)
-                bus.update(task.id) {
-                    it.copy(message = "上传 ${entry.relativePath}")
-                }
-                val result = runCatching {
-                    withTimeout(SINGLE_UPLOAD_TIMEOUT_MS) {
-                        app.fileRepo.uploadFile(
-                            path = targetDir,
-                            contentResolver = app.contentResolver,
-                            uri = entry.uri,
-                            fileName = fileName,
-                            size = entry.size,
-                            mimeType = entry.mimeType,
-                            onProgress = { p ->
-                                bus.update(task.id) { it.copy(fileProgress = p) }
-                            },
+
+                val outcome = uploadWithNetworkGuard(
+                    taskId = task.id,
+                    entry = entry,
+                    targetDir = targetDir,
+                    fileName = fileName,
+                    network = network,
+                )
+
+                if (outcome is UploadOutcome.NetworkLost) {
+                    // The link dropped mid-upload and the request was
+                    // cancelled. Don't count a failure and don't advance: the
+                    // next iteration waits for the network, then this same
+                    // file is retried from the start.
+                    bus.update(task.id) {
+                        it.copy(
+                            phase = TaskProgress.Phase.PAUSED,
+                            fileProgress = 0f,
+                            message = network.pausedMessage(),
                         )
                     }
+                    continue
                 }
-                if (result.isSuccess) {
-                    succeeded++
-                    retryQueue.remove(entry.relativePath)
-                    manifest[entry.relativePath] = SyncedFileEntry(
-                        relativePath = entry.relativePath,
-                        size = entry.size,
-                        lastModified = entry.lastModified,
-                        syncedAt = System.currentTimeMillis(),
-                    )
-                    history.add(
-                        SyncHistoryEntry(
-                            id = UUID.randomUUID().toString(),
-                            taskId = task.id,
+
+                when (outcome) {
+                    is UploadOutcome.Success -> {
+                        succeeded++
+                        retryQueue.remove(entry.relativePath)
+                        manifest[entry.relativePath] = SyncedFileEntry(
                             relativePath = entry.relativePath,
-                            status = "success",
                             size = entry.size,
+                            lastModified = entry.lastModified,
+                            syncedAt = System.currentTimeMillis(),
                         )
-                    )
-                } else {
-                    val err = result.exceptionOrNull()
-                    when {
-                        // Per-file timeout is not a cancellation of the whole
-                        // run — keep going with the remaining files.
-                        err is TimeoutCancellationException -> {
-                            failed++
-                            enqueueRetry(retryQueue, entry, "上传超时")
-                            history.add(
-                                SyncHistoryEntry(
-                                    id = UUID.randomUUID().toString(),
-                                    taskId = task.id,
-                                    relativePath = entry.relativePath,
-                                    status = "failed",
-                                    message = "上传超时",
-                                    size = entry.size,
-                                )
+                        history.add(
+                            SyncHistoryEntry(
+                                id = UUID.randomUUID().toString(),
+                                taskId = task.id,
+                                relativePath = entry.relativePath,
+                                status = "success",
+                                size = entry.size,
                             )
-                        }
-                        // Cancelled by the user / logout: not a failure, and
-                        // not worth a history entry.
-                        err is CancellationException -> abortedReason = CANCELLED_MESSAGE
-                        else -> {
-                            failed++
-                            // Source vanished (deleted or moved on the device):
-                            // keeping it in the retry queue would report the
-                            // same failure on every run forever.
-                            val gone = err is FileNotFoundException
-                            val message = when {
-                                gone -> "源文件已不存在，已放弃"
-                                else -> err?.toErrorMessage() ?: "上传失败"
-                            }
-                            if (err.isUnauthorized()) abortedReason = AUTH_EXPIRED_MESSAGE
-                            if (gone) {
-                                retryQueue.remove(entry.relativePath)
-                            } else {
-                                enqueueRetry(retryQueue, entry, message)
-                            }
-                            history.add(
-                                SyncHistoryEntry(
-                                    id = UUID.randomUUID().toString(),
-                                    taskId = task.id,
-                                    relativePath = entry.relativePath,
-                                    status = "failed",
-                                    message = message,
-                                    size = entry.size,
-                                )
-                            )
-                        }
+                        )
                     }
+                    // Per-file timeout is not a cancellation of the whole
+                    // run — keep going with the remaining files.
+                    is UploadOutcome.Timeout -> {
+                        failed++
+                        enqueueRetry(retryQueue, entry, "上传超时")
+                        history.add(
+                            SyncHistoryEntry(
+                                id = UUID.randomUUID().toString(),
+                                taskId = task.id,
+                                relativePath = entry.relativePath,
+                                status = "failed",
+                                message = "上传超时",
+                                size = entry.size,
+                            )
+                        )
+                    }
+                    is UploadOutcome.Failure -> {
+                        val err = outcome.error
+                        failed++
+                        // Source vanished (deleted or moved on the device):
+                        // keeping it in the retry queue would report the
+                        // same failure on every run forever.
+                        val gone = err is FileNotFoundException
+                        val message = when {
+                            gone -> "源文件已不存在，已放弃"
+                            else -> err?.toErrorMessage() ?: "上传失败"
+                        }
+                        if (err.isUnauthorized()) abortedReason = AUTH_EXPIRED_MESSAGE
+                        if (gone) {
+                            retryQueue.remove(entry.relativePath)
+                        } else {
+                            enqueueRetry(retryQueue, entry, message)
+                        }
+                        history.add(
+                            SyncHistoryEntry(
+                                id = UUID.randomUUID().toString(),
+                                taskId = task.id,
+                                relativePath = entry.relativePath,
+                                status = "failed",
+                                message = message,
+                                size = entry.size,
+                            )
+                        )
+                    }
+                    is UploadOutcome.NetworkLost -> Unit
                 }
                 bus.update(task.id) { it.copy(succeeded = succeeded, failed = failed) }
+                index++
             }
         } catch (e: CancellationException) {
             abortedReason = CANCELLED_MESSAGE
@@ -502,6 +542,94 @@ class SyncEngine(
                             if (retryQueue.isNotEmpty()) append("，待重试 ${retryQueue.size}")
                         },
                 )
+            }
+        }
+    }
+
+    private sealed interface UploadOutcome {
+        data object Success : UploadOutcome
+        data object NetworkLost : UploadOutcome
+        data class Timeout(val error: Throwable?) : UploadOutcome
+        data class Failure(val error: Throwable?) : UploadOutcome
+    }
+
+    /**
+     * Suspends the run while [network] is unavailable. The task is put into
+     * PAUSED so the UI/notification can explain why it is waiting; the
+     * previous phase is restored once a usable network returns.
+     */
+    private suspend fun awaitNetwork(taskId: String, network: SyncNetworkMonitor) {
+        if (network.isNetworkAvailable()) return
+        val previousPhase = app.syncProgress.get(taskId)?.phase
+        app.syncProgress.update(taskId) {
+            it.copy(phase = TaskProgress.Phase.PAUSED, message = network.pausedMessage())
+        }
+        network.awaitAvailable()
+        app.syncProgress.update(taskId) {
+            if (it.phase != TaskProgress.Phase.PAUSED) {
+                it
+            } else {
+                it.copy(
+                    phase = if (previousPhase == TaskProgress.Phase.SCANNING) {
+                        TaskProgress.Phase.SCANNING
+                    } else {
+                        TaskProgress.Phase.UPLOADING
+                    },
+                    message = "网络已恢复，继续同步…",
+                )
+            }
+        }
+    }
+
+    /**
+     * Runs one upload while watching [network]. If the required network
+     * disappears mid-request the OkHttp call is cancelled, so a Wi-Fi drop
+     * cannot keep streaming the rest of a large file over cellular.
+     */
+    private suspend fun uploadWithNetworkGuard(
+        taskId: String,
+        entry: DocEntry,
+        targetDir: String,
+        fileName: String,
+        network: SyncNetworkMonitor,
+    ): UploadOutcome {
+        var networkLost = false
+        return coroutineScope {
+            val upload = async {
+                try {
+                    withTimeout(SINGLE_UPLOAD_TIMEOUT_MS) {
+                        app.fileRepo.uploadFile(
+                            path = targetDir,
+                            contentResolver = app.contentResolver,
+                            uri = entry.uri,
+                            fileName = fileName,
+                            size = entry.size,
+                            mimeType = entry.mimeType,
+                            onProgress = { p ->
+                                app.syncProgress.update(taskId) { it.copy(fileProgress = p) }
+                            },
+                        )
+                    }
+                    UploadOutcome.Success
+                } catch (e: TimeoutCancellationException) {
+                    UploadOutcome.Timeout(e)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    UploadOutcome.Failure(e)
+                }
+            }
+            val guard = launch {
+                network.available.first { !it }
+                networkLost = true
+                upload.cancel()
+            }
+            try {
+                upload.await()
+            } catch (e: CancellationException) {
+                if (networkLost) UploadOutcome.NetworkLost else throw e
+            } finally {
+                guard.cancel()
             }
         }
     }

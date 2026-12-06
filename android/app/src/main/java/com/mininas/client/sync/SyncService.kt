@@ -39,7 +39,9 @@ class SyncService : LifecycleService() {
         lifecycleScope.launch {
             app.syncProgress.tasks.collectLatest { tasks ->
                 val active = tasks.values.filter {
-                    it.phase == TaskProgress.Phase.UPLOADING || it.phase == TaskProgress.Phase.SCANNING
+                    it.phase == TaskProgress.Phase.UPLOADING ||
+                        it.phase == TaskProgress.Phase.SCANNING ||
+                        it.phase == TaskProgress.Phase.PAUSED
                 }
                 if (active.isEmpty()) {
                     // Grace period: the sync engine may not have updated
@@ -53,7 +55,8 @@ class SyncService : LifecycleService() {
                     val current = app.syncProgress.tasks.value
                     val stillActive = current.values.any {
                         it.phase == TaskProgress.Phase.UPLOADING ||
-                            it.phase == TaskProgress.Phase.SCANNING
+                            it.phase == TaskProgress.Phase.SCANNING ||
+                            it.phase == TaskProgress.Phase.PAUSED
                     }
                     if (!stillActive) {
                         stopForegroundCompat()
@@ -62,7 +65,11 @@ class SyncService : LifecycleService() {
                     return@collectLatest
                 }
                 val t = active.first()
-                val msg = "${t.current}/${t.total} · ${t.currentFile}"
+                val msg = if (t.phase == TaskProgress.Phase.PAUSED) {
+                    t.message.ifBlank { "同步已暂停，等待网络恢复…" }
+                } else {
+                    "${t.current}/${t.total} · ${t.currentFile}"
+                }
                 val mgr = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
                 mgr.notify(NOTIF_ID, buildNotification(msg))
             }

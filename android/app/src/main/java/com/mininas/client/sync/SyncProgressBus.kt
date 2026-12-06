@@ -21,7 +21,7 @@ data class TaskProgress(
     val skipped: Int = 0,
     val message: String = "",
 ) {
-    enum class Phase { IDLE, SCANNING, UPLOADING, DONE, FAILED, CANCELLED }
+    enum class Phase { IDLE, SCANNING, UPLOADING, PAUSED, DONE, FAILED, CANCELLED }
 
     /**
      * Continuous 0..1 progress for the whole run, including the file that is
