@@ -397,9 +397,11 @@ class SyncEngine(
         val processed = AtomicInteger(0)
         val succeededCount = AtomicInteger(0)
         val failedCount = AtomicInteger(0)
-        // index -> in-flight fraction of that file (0..1). Summed for the
-        // aggregate bar so it keeps moving while a large file uploads.
-        val inFlight = ConcurrentHashMap<Int, Float>()
+        // index -> current in-flight file (path + its own 0..1 fraction).
+        // Summed for the aggregate bar so it keeps moving while a large file
+        // uploads, and exposed as a list so the UI can show per-file
+        // percentages even with several uploads in parallel.
+        val inFlight = ConcurrentHashMap<Int, ActiveFileProgress>()
         // Guards the manifest, the retry queue, the history and the
         // consecutive-timeout streak.
         val stateLock = Mutex()
@@ -410,11 +412,14 @@ class SyncEngine(
         var consecutiveTimeouts = 0
 
         fun publishProgress() {
-            val partial = inFlight.values.sum().coerceAtMost(workerCount.toFloat())
+            val active = inFlight.entries.sortedBy { it.key }.map { it.value }
+            val partial = active.sumOf { it.fraction.toDouble() }.toFloat()
+                .coerceAtMost(workerCount.toFloat())
             bus.update(task.id) {
                 it.copy(
                     current = processed.get(),
                     fileProgress = partial,
+                    activeFiles = active,
                     succeeded = succeededCount.get(),
                     failed = failedCount.get(),
                 )
@@ -468,9 +473,9 @@ class SyncEngine(
                                     // only on visible steps, otherwise the
                                     // notification would be reposted thousands
                                     // of times per file.
-                                    val previous = inFlight[index] ?: 0f
+                                    val previous = inFlight[index]?.fraction ?: 0f
                                     if (p >= 1f || p - previous >= PROGRESS_EPSILON) {
-                                        inFlight[index] = p
+                                        inFlight[index] = ActiveFileProgress(entry.relativePath, p)
                                         publishProgress()
                                     }
                                 },
@@ -649,6 +654,10 @@ class SyncEngine(
                     phase = finalPhase,
                     current = if (finishedAll) files.size else processed.get(),
                     fileProgress = if (finishedAll) 0f else it.fileProgress,
+                    // The run is over: no file is in flight anymore, so drop
+                    // the per-file rows instead of leaving the last percentage
+                    // frozen under "已完成"/"已取消".
+                    activeFiles = emptyList(),
                     message = aborted?.let { r -> "$r（成功 $succeeded，失败 $failed）" }
                         ?: buildString {
                             append("完成：成功 $succeeded，已存在跳过 $preSkipped，失败 $failed")

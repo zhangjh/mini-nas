@@ -286,7 +286,6 @@ private fun SyncTaskCard(
                             append("${(p.fraction * 100).toInt()}% · 已处理 ${p.current}/${p.total}")
                             append("（成功 ${p.succeeded} / 失败 ${p.failed}）")
                             if (p.skipped > 0) append(" · 已跳过 ${p.skipped}")
-                            if (p.currentFile.isNotBlank()) append(" · ${p.currentFile}")
                         }
                         TaskProgress.Phase.PAUSED -> p.message.ifBlank { "同步已暂停，等待网络恢复…" }
                         TaskProgress.Phase.DONE -> "完成：成功 ${p.succeeded}，跳过 ${p.skipped}，失败 ${p.failed}"
@@ -297,6 +296,31 @@ private fun SyncTaskCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
+                // 并发上传时每个在飞文件都有自己的字节进度，逐行展示，
+                // 让用户能看出大文件正在推进，而不是只看到整批任务的百分比。
+                if (p.activeFiles.isNotEmpty()) {
+                    Spacer(Modifier.height(2.dp))
+                    p.activeFiles.forEach { f ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                f.relativePath,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                "${(f.fraction * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
             }
         }
     }

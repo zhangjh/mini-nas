@@ -5,6 +5,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+/** One file currently being uploaded, with its own 0..1 byte progress. */
+data class ActiveFileProgress(
+    val relativePath: String,
+    val fraction: Float,
+)
+
 /**
  * Per-task live progress, broadcast from [SyncEngine] to UI via StateFlow.
  * Keyed by task id.
@@ -16,6 +22,7 @@ data class TaskProgress(
     val total: Int = 0,
     val currentFile: String = "",
     val fileProgress: Float = 0f,
+    val activeFiles: List<ActiveFileProgress> = emptyList(),
     val succeeded: Int = 0,
     val failed: Int = 0,
     val skipped: Int = 0,
@@ -31,7 +38,9 @@ data class TaskProgress(
      * that did not happen. [fileProgress] carries the summed fraction of the
      * files currently in flight (0..concurrency), which keeps the bar moving
      * during a large upload without making it jump backwards when the
-     * parallel workers finish out of order.
+     * parallel workers finish out of order. [activeFiles] exposes each
+     * in-flight file's own fraction so the UI can still show a per-file
+     * percentage while several uploads run in parallel.
      */
     val fraction: Float
         get() {
