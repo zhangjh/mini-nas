@@ -1,6 +1,7 @@
 package api
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"io"
@@ -126,7 +127,22 @@ func (h *FileHandler) Match(w http.ResponseWriter, r *http.Request) {
 	}
 	// 显式限长：这份 body 是客户端可控的，不设上限等于允许一次请求把
 	// 内存打满。
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxMatchBody)).Decode(&req); err != nil {
+	//
+	// 客户端会把清单 gzip 后再发（重复文件名高度可压，实测 220KB → 3.9KB），
+	// 因此要限两次：压缩体本身，以及解压后的字节数。只限前者会给「几 KB
+	// 解出上百 MB」留下空间，解压炸弹正是这么来的。
+	body := http.MaxBytesReader(w, r.Body, maxMatchBody)
+	var src io.Reader = body
+	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+		zr, err := gzip.NewReader(body)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, model.APIResponse{OK: false, Error: "invalid gzip body"})
+			return
+		}
+		defer zr.Close()
+		src = io.LimitReader(zr, maxMatchBody)
+	}
+	if err := json.NewDecoder(src).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, model.APIResponse{OK: false, Error: "invalid request"})
 		return
 	}
