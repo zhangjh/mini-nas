@@ -5,7 +5,6 @@ import android.net.Uri
 import com.mininas.client.data.api.ApiProvider
 import com.mininas.client.data.api.CreateMountRequest
 import com.mininas.client.data.api.DeleteRequest
-import com.mininas.client.data.api.ExistsRequest
 import com.mininas.client.data.api.FileInfo
 import com.mininas.client.data.api.FileList
 import com.mininas.client.data.api.MkdirRequest
@@ -52,39 +51,13 @@ class FileRepository(
         sortDesc: Boolean? = null,
     ): FileList = api.listFiles(path, page, pageSize, sortBy, sortDesc).unwrap()
 
-    suspend fun getFileInfo(path: String): FileInfo = api.getFileInfo(path).unwrap()
-
     /**
-     * 递归列出服务端 [path] 下的所有文件（不含目录），用于同步时跳过
-     * 远端已存在的文件。服务端对应 GET /api/files/tree。
+     * 递归列出服务端 [path] 下的所有文件（不含目录）。同步时用它一次摸清
+     * 远端已有内容（首轮按「文件名 + 大小」判定是否已同步）。服务端对应
+     * GET /api/files/tree。
      */
     suspend fun listFileTree(path: String): List<FileInfo> =
         api.listFileTree(path).unwrap()
-
-    /**
-     * Returns the [FileInfo] for [path], or null if the file does not exist
-     * on the server. Network/other errors still throw.
-     */
-    suspend fun getFileInfoOrNull(path: String): FileInfo? {
-        return try {
-            api.getFileInfo(path).unwrap()
-        } catch (e: retrofit2.HttpException) {
-            if (e.code() == 404) null else throw e
-        }
-    }
-
-    /**
-     * 批量查询远端已存在的文件大小，键是传入的虚拟路径。
-     *
-     * 与 [listFileTree] 的分工：整棵树适合首轮一次摸清远端全貌，但它是
-     * 「按文件名」的近似（重装后目录结构可能变了）；本方法按确切路径 +
-     * 大小核对，用于修正同名不同路径的误跳过。一次请求覆盖 [EXISTS_BATCH]
-     * 个路径，不是每文件一次往返。
-     */
-    suspend fun existsBatch(paths: List<String>): Map<String, Long> {
-        if (paths.isEmpty()) return emptyMap()
-        return api.existsBatch(ExistsRequest(paths)).unwrap().sizes
-    }
 
     /**
      * 分片 / 断点续传上传。大于 [ChunkedUploader.CHUNK_SIZE] 的文件走这条路：
@@ -189,11 +162,6 @@ class FileRepository(
 
     suspend fun deleteMount(name: String) {
         api.deleteMount(name).unwrap()
-    }
-
-    companion object {
-        /** 单次批量存在性查询的路径数上限，与服务端 maxExistsBatch 对齐。 */
-        const val EXISTS_BATCH = 500
     }
 }
 

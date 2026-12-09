@@ -50,24 +50,11 @@ interface ApiService {
     @GET("/api/files/tree")
     suspend fun listFileTree(@Query("path") path: String): ApiResponse<List<FileInfo>>
 
-    @GET("/api/files/info")
-    suspend fun getFileInfo(@Query("path") path: String): ApiResponse<FileInfo>
-
     @GET("/api/files/search")
     suspend fun searchFiles(
         @Query("q") q: String,
         @Query("path") path: String? = null,
     ): ApiResponse<List<FileInfo>>
-
-    /**
-     * 批量查询一批虚拟路径在远端是否已存在及大小。
-     *
-     * 按文件名比对的跳过逻辑会误判同名不同路径的文件（不同相机目录里的
-     * IMG_0001.JPG 很常见），这里按「确切路径 + 大小」核对，一次请求覆盖
-     * 整批，而不是每文件一次往返。
-     */
-    @POST("/api/files/exists")
-    suspend fun existsBatch(@Body body: ExistsRequest): ApiResponse<ExistsResult>
 
     // ---- 分片 / 断点续传上传（Android 同步） ----
 

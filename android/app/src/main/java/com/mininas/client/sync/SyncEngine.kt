@@ -12,7 +12,6 @@ import com.mininas.client.data.prefs.SyncStore
 import com.mininas.client.data.prefs.SyncTaskDef
 import com.mininas.client.data.prefs.SyncedFileEntry
 import com.mininas.client.data.repo.ChunkedUploader
-import com.mininas.client.data.repo.FileRepository
 import com.mininas.client.data.repo.toErrorMessage
 import com.mininas.client.util.PathUtil
 import kotlinx.coroutines.CancellationException
@@ -277,52 +276,30 @@ class SyncEngine(
         // the per-file progress.
         val manifest = app.syncStore.getSyncedFiles(task.syncKey).toMutableMap()
 
-        // 远端核对：一次批量查询，把「远端已有」的文件从任务里剔除。
+        // 远端核对：一次拉取目标目录的文件清单，把「远端已有」的文件从任务
+        // 里剔除。
         //
-        // 优先用 exists 按「确切路径 + 大小」比对。早先的实现是首轮拉整棵树
-        // 再按文件名匹配，误跳过很常见：不同相机目录里的 IMG_0001.JPG、
-        // 不同子目录里的同名文档，都会被当成已同步而不上传——这类文件用户
-        // 永远看不到，属于静默丢数据。exists 一次请求覆盖 500 个路径，成本
-        // 与树查询同量级，但结论是确定的。
+        // 比对用「文件名 + 大小」，不用确切路径：同一个文件在服务端的落点
+        // 未必等于本地的相对路径——之前同步到别的子目录、或改过目标目录，
+        // 路径比对都会判成「远端没有」而重传一遍。文件名 + 大小足以识别
+        // 「这份内容已经在远端」，也不受目录结构变化影响。
         //
-        // 服务端较旧没有该接口时（404）退回原来的树 + 文件名匹配，行为与
-        // 之前一致。
-        // 下面这次远端核对会发真实请求，先确认路由可用（仅局域网模式下
-        // 不在家时不该把请求发到公网地址）。
+        // 只在首轮（本地清单为空）拉整棵树：小图库上是几百 KB，每轮都拉会
+        // 反过来拖慢同步。稳态由本地 manifest 逐路径判定，无需再问远端。
+        // 这次核对会发真实请求，先确认路由可用（仅局域网模式下不在家时
+        // 不该把请求发到公网地址）。
         awaitUsableRoute(task.id, network, lanOnly)
 
-        val remoteExact: Map<String, Long>? = if (files.isNotEmpty()) {
-            bus.update(task.id) { it.copy(message = "核对远端已同步文件…") }
-            val prefix = task.targetPath.trimEnd('/') + "/"
-            runCatching {
-                files
-                    .chunked(FileRepository.EXISTS_BATCH)
-                    .flatMap { group ->
-                        app.fileRepo
-                            .existsBatch(group.map { PathUtil.join(task.targetPath, it.relativePath) })
-                            .map { (path, size) -> path.removePrefix(prefix) to size }
-                    }
-                    .toMap()
-            }.getOrNull()
-        } else {
-            emptyMap()
-        }
-
-        // 退路：按文件名比对。只在 exists 不可用且是首轮（本地清单为空）时
-        // 才拉整棵树——重装 App 或清缓存后清单全丢，这一遍能避免整库重传。
-        val remoteFileNames: Set<String> = if (remoteExact == null && lastSyncAt == 0L) {
+        val remoteKeys: Set<String>? = if (files.isNotEmpty() && lastSyncAt == 0L) {
             bus.update(task.id) { it.copy(message = "检查远端已同步文件…") }
-            try {
+            runCatching {
                 app.fileRepo.listFileTree(task.targetPath)
                     .asSequence()
                     .filter { !it.isDir }
-                    .map { it.name }
-                    .toSet()
-            } catch (e: Exception) {
-                emptySet()
-            }
+                    .mapTo(HashSet()) { remoteKey(it.name, it.size) }
+            }.getOrNull()
         } else {
-            emptySet()
+            null
         }
 
         val history = mutableListOf<SyncHistoryEntry>()
@@ -330,21 +307,17 @@ class SyncEngine(
 
         // Pre-filter the collected list: drop every entry that is already
         // synced (unchanged per the local manifest, or present on the server
-        // by name on the first run). The upload loop below therefore only
-        // ever sees genuinely new/modified files.
+        // by name + size on the first run). The upload loop below therefore
+        // only ever sees genuinely new/modified files.
         files = files.filterNot { entry ->
             val local = manifest[entry.relativePath]
             val localUpToDate = local != null &&
                 local.size == entry.size &&
                 (entry.lastModified == 0L || local.lastModified == entry.lastModified)
             val fileName = entry.relativePath.substringAfterLast('/')
-            // exists 给的是「路径 → 大小」，必须两者都对上才算已同步：同名
-            // 同路径但内容变了（重拍、编辑后覆盖）仍然要重传。
-            val onRemote = if (remoteExact != null) {
-                remoteExact[entry.relativePath] == entry.size
-            } else {
-                fileName in remoteFileNames
-            }
+            // 文件名 + 大小都对上才算已同步：同名但大小不同说明内容变了
+            // （重拍、编辑后覆盖），仍要重传。
+            val onRemote = remoteKeys?.contains(remoteKey(fileName, entry.size)) == true
             if (!localUpToDate && !onRemote) return@filterNot false
 
             preSkipped++
@@ -1046,6 +1019,12 @@ class SyncEngine(
         }
         return maxLastModified
     }
+
+    /**
+     * 把「文件名 + 大小」压成一个比对键，用于判断远端是否已有这份内容。
+     * 大小的作用是区分同名不同内容；文件名用 NUL 间隔，避免拼接产生歧义。
+     */
+    private fun remoteKey(name: String, size: Long): String = "$name\u0000$size"
 
     /**
      * 单个文件上传的硬超时，随文件体积放大。

@@ -112,46 +112,6 @@ func (h *FileHandler) Tree(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, model.APIResponse{OK: true, Data: files})
 }
 
-// Exists 批量查询一批虚拟路径中已存在（且为普通文件）的大小。
-//
-// Tree 给的是「按文件名」的近似答案：重装 App 后目录结构可能已变，同名
-// 不同路径的文件会被误判成已同步而不上传。这里按确切路径 + 大小核对，
-// 一次请求覆盖整批，用于修正那类误跳过。
-func (h *FileHandler) Exists(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Paths []string `json:"paths"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, model.APIResponse{OK: false, Error: "invalid request"})
-		return
-	}
-	if len(req.Paths) > maxExistsBatch {
-		writeJSON(w, http.StatusBadRequest, model.APIResponse{
-			OK: false, Error: "too many paths in one request",
-		})
-		return
-	}
-
-	sizes := make(map[string]int64, len(req.Paths))
-	for _, p := range req.Paths {
-		if p == "" {
-			continue
-		}
-		info, err := h.fileSvc.GetFileInfo(p)
-		if err != nil || info.IsDir {
-			continue
-		}
-		sizes[p] = info.Size
-	}
-
-	writeJSON(w, http.StatusOK, model.APIResponse{OK: true, Data: map[string]any{
-		"sizes": sizes,
-	}})
-}
-
-// maxExistsBatch 限制单次批量查询的路径数，防止请求把内存撑爆。
-const maxExistsBatch = 2000
-
 func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
 

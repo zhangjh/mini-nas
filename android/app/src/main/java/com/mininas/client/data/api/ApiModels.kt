@@ -134,10 +134,3 @@ data class UploadCompleteResult(
     val name: String = "",
     val duplicate: Boolean = false,
 )
-
-/** 批量存在性查询：一次换掉 N 次 GET /files/info。 */
-@Serializable
-data class ExistsRequest(val paths: List<String>)
-
-@Serializable
-data class ExistsResult(val sizes: Map<String, Long> = emptyMap())
