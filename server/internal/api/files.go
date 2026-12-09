@@ -112,6 +112,49 @@ func (h *FileHandler) Tree(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, model.APIResponse{OK: true, Data: files})
 }
 
+// Match 批量核对一批「文件名 + 大小」是否已存在于指定目录下。
+//
+// 同步客户端要判断「这份文件远端有没有」。拉整棵树回本地比是最直观的做法，
+// 但那棵树与远端文件数同阶、每项还带 path/mtime/mode：5 千文件约 700KB，
+// 5 万文件就是 7MB 量级，且全部走 NAS 上行——家宽里最窄的一段。待传文件
+// 通常只是远端的一小撮，因此反转方向：客户端把待传清单发上来（每项几十
+// 字节，走客户端上行），服务端走一遍目录，只回传命中项在请求里的下标。
+func (h *FileHandler) Match(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path  string           `json:"path"`
+		Files []model.MatchHit `json:"files"`
+	}
+	// 显式限长：这份 body 是客户端可控的，不设上限等于允许一次请求把
+	// 内存打满。
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxMatchBody)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, model.APIResponse{OK: false, Error: "invalid request"})
+		return
+	}
+	if len(req.Files) > maxMatchFiles {
+		writeJSON(w, http.StatusBadRequest, model.APIResponse{
+			OK: false, Error: "too many files in one request",
+		})
+		return
+	}
+
+	matched, err := h.fileSvc.MatchNameSize(req.Path, req.Files)
+	if err != nil {
+		writeFileError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.APIResponse{OK: true, Data: map[string]any{
+		"matched": matched,
+	}})
+}
+
+const (
+	// maxMatchFiles 限制单次比对的文件数。再多就该拆几次请求：一次把几万个
+	// 名字塞进来，遍历时间与内存都会随请求线性变长。
+	maxMatchFiles = 20000
+	// maxMatchBody 是比对上行的 body 上限，按 20000 项 × 平均 40 字节留足余量。
+	maxMatchBody = 8 << 20
+)
+
 func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
 

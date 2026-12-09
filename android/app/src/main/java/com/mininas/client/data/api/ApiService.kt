@@ -47,14 +47,20 @@ interface ApiService {
         @Query("sort_desc") sortDesc: Boolean? = null,
     ): ApiResponse<FileList>
 
-    @GET("/api/files/tree")
-    suspend fun listFileTree(@Query("path") path: String): ApiResponse<List<FileInfo>>
-
     @GET("/api/files/search")
     suspend fun searchFiles(
         @Query("q") q: String,
         @Query("path") path: String? = null,
     ): ApiResponse<List<FileInfo>>
+
+    /**
+     * 把待上传文件的「文件名 + 大小」发给服务端，只收回命中的那些。
+     *
+     * 比拉整棵树省得多：树的大小与远端文件数同阶，而这里进出的数据量只与
+     * 本次待传数量相关，且请求体走客户端上行，不占用 NAS 那条窄上行。
+     */
+    @POST("/api/files/match")
+    suspend fun matchFiles(@Body body: MatchRequest): ApiResponse<MatchResult>
 
     // ---- 分片 / 断点续传上传（Android 同步） ----
 

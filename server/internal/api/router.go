@@ -68,6 +68,9 @@ func NewRouter(d Deps) http.Handler {
 		r.Get("/files/tree", fileH.Tree)
 		r.Get("/files/info", fileH.Info)
 		r.Get("/files/search", fileH.Search)
+		// 按「文件名 + 大小」批量核对远端已有文件：同步客户端用它在首轮
+		// 剔除已上传过的文件，比拉整棵树省得多。
+		r.Post("/files/match", fileH.Match)
 		r.Post("/files/upload", fileH.Upload)
 		// Android 同步走 PUT 分片协议；旧的 multipart POST 留给 Web 手工上传。
 		// 分片序号必须是路径参数：chi 只按路由模板里的参数名填充 URLParam，

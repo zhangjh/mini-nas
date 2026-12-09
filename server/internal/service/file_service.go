@@ -454,6 +454,109 @@ func (s *FileService) ListTree(virtualPath string) ([]model.FileInfo, error) {
 	return files, nil
 }
 
+// MatchNameSize 在 virtualPath 下递归比对「文件名 + 大小」，回传命中项的下标。
+//
+// 同步客户端要判断「这份文件远端有没有」，早先是把整棵目录树拉回去自己比。
+// 那棵树与远端文件数同阶（每项还带 path/mtime/mode），慢速链路上是纯浪费：
+// 待传的文件通常远少于远端已有文件。这里改成客户端把「文件名 + 大小」发上来，
+// 服务端走一遍目录只回传命中项的下标——回传方向走的是 NAS 上行（家宽最窄的
+// 一段），所以只回 int 而不是「文件名 + 大小」，命中率高时能省一个数量级。
+//
+// 命中判定与 Tree 保持一致：过滤暂存文件与回收站目录，并把去重跳过的虚拟
+// 条目算作「存在」，否则那些被去重的照片会被当成远端没有而反复重传。
+func (s *FileService) MatchNameSize(virtualPath string, want []model.MatchHit) ([]int, error) {
+	mount, mountName, rel := s.mountSvc.ResolveMount(virtualPath)
+	if mount == nil {
+		return nil, ErrMountNotFound
+	}
+
+	// 按文件名建索引：绝大多数条目在「名字不在请求里」这一步就被排除，
+	// 不必再 stat 取大小——目录遍历的主要开销正是每个文件的 stat。
+	// 同名同大小在请求里重复出现时只保留第一个下标，客户端是按集合用的。
+	indexByName := make(map[string][]int, len(want))
+	for i, f := range want {
+		if f.Name == "" {
+			continue
+		}
+		indexByName[f.Name] = append(indexByName[f.Name], i)
+	}
+
+	hits := make([]int, 0, len(want))
+	if len(indexByName) == 0 {
+		return hits, nil
+	}
+
+	seen := make(map[int]struct{}, len(want))
+	add := func(name string, size int64) {
+		indexes, ok := indexByName[name]
+		if !ok {
+			return
+		}
+		for _, i := range indexes {
+			if want[i].Size != size {
+				continue
+			}
+			if _, dup := seen[i]; dup {
+				return
+			}
+			seen[i] = struct{}{}
+			hits = append(hits, i)
+			return
+		}
+	}
+
+	absDir := s.mountPath(mount, rel)
+	if _, err := os.Stat(absDir); err == nil {
+		walkErr := filepath.WalkDir(absDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil // skip unreadable entries
+			}
+			if d.IsDir() {
+				if d.Name() == trashDirName {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if IsUploadStage(d.Name()) {
+				return nil
+			}
+			if _, ok := indexByName[d.Name()]; !ok {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return nil // 遍历期间被删除，跳过即可
+			}
+			add(info.Name(), info.Size())
+			return nil
+		})
+		if walkErr != nil {
+			return nil, walkErr
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+
+	// 去重跳过：这些文件的内容仍在（原始副本在别处），对同步而言就是「已有」。
+	// 与 ListTree 一致，先按名字与大小筛一遍再校验原件，避免为每条记录 Lstat。
+	if s.skipIndex != nil {
+		if skips, err := s.skipIndex.ListSkips(virtualJoin(mountName, rel)); err == nil {
+			for i := range skips {
+				name := filepath.Base(skips[i].Path)
+				if _, ok := indexByName[name]; !ok {
+					continue
+				}
+				if !s.skipIndex.VerifySkipTarget(&skips[i]) {
+					continue
+				}
+				add(name, skips[i].Size)
+			}
+		}
+	}
+
+	return hits, nil
+}
+
 func (s *FileService) Mkdir(virtualPath string) error {
 	abs, _, err := s.safeAbs(virtualPath)
 	if err != nil {

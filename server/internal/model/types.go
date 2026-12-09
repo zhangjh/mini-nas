@@ -11,6 +11,15 @@ type FileInfo struct {
 	Mode    os.FileMode `json:"mode"`
 }
 
+// MatchHit 是「文件名 + 大小」比对的一次命中。
+//
+// 同步客户端用它判断「这份文件远端是否已有」：只传文件名与大小，服务端
+// 回传命中的那部分，避免把整棵目录树推到慢速链路上。
+type MatchHit struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+}
+
 type FileList struct {
 	Items    []FileInfo `json:"items"`
 	Total    int        `json:"total"`

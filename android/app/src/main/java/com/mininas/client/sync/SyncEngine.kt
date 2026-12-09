@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import com.mininas.client.MiniNasApp
+import com.mininas.client.data.api.MatchFile
 import com.mininas.client.data.prefs.PendingUpload
 import com.mininas.client.data.prefs.SyncHistoryEntry
 import com.mininas.client.data.prefs.SyncStore
@@ -276,26 +277,32 @@ class SyncEngine(
         // the per-file progress.
         val manifest = app.syncStore.getSyncedFiles(task.syncKey).toMutableMap()
 
-        // 远端核对：一次拉取目标目录的文件清单，把「远端已有」的文件从任务
-        // 里剔除。
+        // 远端核对：把待传文件的「文件名 + 大小」发给服务端，只收回命中的。
+        //
+        // 早先是拉整棵树回本地比。那棵树与远端文件数同阶（每项还带
+        // path/mtime/mode），5 万文件就是 10MB 量级，而待传的通常只是其中
+        // 一小撮——在隧道上这份流量纯属浪费，也正落在 NAS 那条窄上行上。
+        // 反过来只发清单：请求体走客户端上行，响应只有命中项，进出都只与
+        // 本次待传数量相关。
         //
         // 比对用「文件名 + 大小」，不用确切路径：同一个文件在服务端的落点
         // 未必等于本地的相对路径——之前同步到别的子目录、或改过目标目录，
-        // 路径比对都会判成「远端没有」而重传一遍。文件名 + 大小足以识别
-        // 「这份内容已经在远端」，也不受目录结构变化影响。
+        // 路径比对都会判成「远端没有」而重传一遍。
         //
-        // 只在首轮（本地清单为空）拉整棵树：小图库上是几百 KB，每轮都拉会
-        // 反过来拖慢同步。稳态由本地 manifest 逐路径判定，无需再问远端。
         // 这次核对会发真实请求，先确认路由可用（仅局域网模式下不在家时
         // 不该把请求发到公网地址）。
         awaitUsableRoute(task.id, network, lanOnly)
 
-        val remoteKeys: Set<String>? = if (files.isNotEmpty() && lastSyncAt == 0L) {
-            bus.update(task.id) { it.copy(message = "检查远端已同步文件…") }
+        val remoteKeys: Set<String>? = if (files.isNotEmpty()) {
+            bus.update(task.id) { it.copy(message = "核对远端已同步文件…") }
             runCatching {
-                app.fileRepo.listFileTree(task.targetPath)
-                    .asSequence()
-                    .filter { !it.isDir }
+                app.fileRepo
+                    .matchExisting(
+                        path = task.targetPath,
+                        files = files.map {
+                            MatchFile(it.relativePath.substringAfterLast('/'), it.size)
+                        },
+                    )
                     .mapTo(HashSet()) { remoteKey(it.name, it.size) }
             }.getOrNull()
         } else {
@@ -307,8 +314,8 @@ class SyncEngine(
 
         // Pre-filter the collected list: drop every entry that is already
         // synced (unchanged per the local manifest, or present on the server
-        // by name + size on the first run). The upload loop below therefore
-        // only ever sees genuinely new/modified files.
+        // by name + size). The upload loop below therefore only ever sees
+        // genuinely new/modified files.
         files = files.filterNot { entry ->
             val local = manifest[entry.relativePath]
             val localUpToDate = local != null &&

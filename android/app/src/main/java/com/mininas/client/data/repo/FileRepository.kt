@@ -7,6 +7,8 @@ import com.mininas.client.data.api.CreateMountRequest
 import com.mininas.client.data.api.DeleteRequest
 import com.mininas.client.data.api.FileInfo
 import com.mininas.client.data.api.FileList
+import com.mininas.client.data.api.MatchFile
+import com.mininas.client.data.api.MatchRequest
 import com.mininas.client.data.api.MkdirRequest
 import com.mininas.client.data.api.Mount
 import com.mininas.client.data.api.MoveCopyRequest
@@ -23,6 +25,12 @@ import okio.ForwardingSink
 import okio.buffer
 import java.io.File
 import java.io.IOException
+
+/**
+ * 单次「远端已存在」核对的条目上限。与服务端 maxMatchFiles 对齐：
+ * 再大就拆成几次请求，免得一次遍历被一批名字拖太久。
+ */
+private const val MATCH_BATCH = 20_000
 
 /**
  * High-level wrapper around [com.mininas.client.data.api.ApiService] for
@@ -52,12 +60,24 @@ class FileRepository(
     ): FileList = api.listFiles(path, page, pageSize, sortBy, sortDesc).unwrap()
 
     /**
-     * 递归列出服务端 [path] 下的所有文件（不含目录）。同步时用它一次摸清
-     * 远端已有内容（首轮按「文件名 + 大小」判定是否已同步）。服务端对应
-     * GET /api/files/tree。
+     * 批量核对远端已有的文件：「文件名 + 大小」都对上的算已存在。
+     *
+     * 比拉整棵树省得多——树的大小与远端文件数同阶，而这里进出的数据量只与
+     * [files] 相关，且请求体走客户端上行，不占用 NAS 那条窄上行。服务端
+     * 对应 POST /api/files/match。
      */
-    suspend fun listFileTree(path: String): List<FileInfo> =
-        api.listFileTree(path).unwrap()
+    suspend fun matchExisting(path: String, files: List<MatchFile>): Set<MatchFile> {
+        if (files.isEmpty()) return emptySet()
+        val hits = HashSet<MatchFile>()
+        files.chunked(MATCH_BATCH).forEach { group ->
+            // 服务端只回下标；越界的下标直接忽略，不能因为一条脏数据让
+            // 整轮同步失败。
+            api.matchFiles(MatchRequest(path, group)).unwrap().matched.forEach { index ->
+                group.getOrNull(index)?.let(hits::add)
+            }
+        }
+        return hits
+    }
 
     /**
      * 分片 / 断点续传上传。大于 [ChunkedUploader.CHUNK_SIZE] 的文件走这条路：

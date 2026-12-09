@@ -134,3 +134,19 @@ data class UploadCompleteResult(
     val name: String = "",
     val duplicate: Boolean = false,
 )
+
+/** 「文件名 + 大小」比对的一项：同步时用来判断远端是否已有这份内容。 */
+@Serializable
+data class MatchFile(val name: String, val size: Long)
+
+@Serializable
+data class MatchRequest(val path: String, val files: List<MatchFile>)
+
+/**
+ * [matched] 是命中项在 [MatchRequest.files] 里的下标。
+ *
+ * 只回下标而不是「文件名 + 大小」：响应走 NAS 上行（家宽最窄的一段），
+ * 命中率高时（重装后整库比对）这样能省一个数量级。
+ */
+@Serializable
+data class MatchResult(val matched: List<Int> = emptyList())
