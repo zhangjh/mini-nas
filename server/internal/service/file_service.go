@@ -257,6 +257,11 @@ func (s *FileService) listDir(absDir, mountName, rel string, page, pageSize int,
 		if entry.IsDir() && entry.Name() == trashDirName {
 			continue
 		}
+		// 正在上传的暂存文件同理：它还不是用户的数据，出现在列表里
+		// 只会让人以为同步出了重复文件。
+		if !entry.IsDir() && IsUploadStage(entry.Name()) {
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil {
 			continue
@@ -383,6 +388,11 @@ func (s *FileService) ListTree(virtualPath string) ([]model.FileInfo, error) {
 				if d.Name() == trashDirName {
 					return filepath.SkipDir
 				}
+				return nil
+			}
+			// 尚未 Commit 的暂存文件不是远端已有文件，不能出现在给同步客户端
+			// 的比对结果里，否则客户端会把它当成「已存在」而跳过真正的文件。
+			if IsUploadStage(d.Name()) {
 				return nil
 			}
 			relToWalk, err := filepath.Rel(absDir, p)
@@ -614,6 +624,72 @@ type PendingWrite struct {
 	Size        int64
 }
 
+// UploadStagePrefix 是分片上传在目标目录内使用的暂存文件名前缀。
+//
+// 暂存文件必须与目标文件同目录：Complete 用 os.Rename 原子落盘，跨文件系统
+// 会直接失败（EXDEV）——用户挂载点可能是另一块盘，而 data/uploads 一定不是。
+// 代价是它出现在用户能看到的地方，所以列表 / 树 / 搜索都把它过滤掉。
+const UploadStagePrefix = ".mininas-upload-"
+
+// IsUploadStage 判断文件名是否是分片上传的暂存文件。
+func IsUploadStage(name string) bool {
+	return strings.HasPrefix(name, UploadStagePrefix) && strings.HasSuffix(name, ".part")
+}
+
+// UploadStagePath 返回目标文件同目录下的暂存文件路径，并按需创建目录。
+func (s *FileService) UploadStagePath(virtualPath, fileName string) (string, error) {
+	abs, _, err := s.safeAbs(virtualPath)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(abs)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, fileName), nil
+}
+
+// StageFromExisting 把一个已经写好的暂存文件包装成待提交的上传。
+//
+// 分片上传把每个分片按偏移直写进暂存文件，因此落盘时只需要过一次 MD5
+// （一次顺序读），不再像 StageFile 那样把整份内容重写一遍——慢盘上省掉的
+// 是整个文件大小的写入量，对大视频尤其明显。
+func (s *FileService) StageFromExisting(virtualPath, tmpPath string) (*PendingWrite, error) {
+	abs, _, err := s.safeAbs(virtualPath)
+	if err != nil {
+		return nil, err
+	}
+
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+
+	digest := md5.New()
+	n, err := io.Copy(digest, f)
+	if err != nil {
+		return nil, err
+	}
+	if n != info.Size() {
+		return nil, fmt.Errorf("stage file truncated: read %d of %d", n, info.Size())
+	}
+
+	return &PendingWrite{
+		svc:         s,
+		virtualPath: virtualPath,
+		absPath:     abs,
+		tmpPath:     tmpPath,
+		MD5:         hex.EncodeToString(digest.Sum(nil)),
+		Size:        n,
+	}, nil
+}
+
 // StageFile 把 reader 的内容写入目标路径同目录下的临时文件，并计算 MD5。
 func (s *FileService) StageFile(virtualPath string, reader io.Reader) (*PendingWrite, error) {
 	abs, _, err := s.safeAbs(virtualPath)
@@ -748,6 +824,9 @@ func (s *FileService) Search(q string, virtualPath string) []model.FileInfo {
 			// 里面全是用户已经决定清理的副本，搜出来只会让人以为没删干净。
 			if info.IsDir() && info.Name() == trashDirName {
 				return filepath.SkipDir
+			}
+			if !info.IsDir() && IsUploadStage(info.Name()) {
+				return nil
 			}
 			if !strings.Contains(strings.ToLower(info.Name()), qLower) {
 				return nil

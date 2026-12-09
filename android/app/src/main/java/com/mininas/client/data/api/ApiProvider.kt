@@ -2,6 +2,7 @@ package com.mininas.client.data.api
 
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import kotlinx.serialization.json.Json
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
@@ -34,7 +35,20 @@ class ApiProvider(
     )
     private var fallbackInterceptor: FallbackInterceptor? = null
 
+    /**
+     * 同步上传会同时占用多条到同一主机的连接（3 个文件 × 4 个分片，最坏
+     * 12 条）。OkHttp 默认 `maxRequestsPerHost = 5`，超出的请求会在本地
+     * 队列里等待，而调用方的分片超时预算把排队时间也算在内——于是「还没
+     * 发出去」被当成「传得太慢」，触发无谓重试。上限调高让并发真正落到
+     * 网络上；[uploadOkHttp] 通过 newBuilder 共用这一个 dispatcher。
+     */
+    private val dispatcher = Dispatcher().apply {
+        maxRequests = MAX_CONCURRENT_REQUESTS
+        maxRequestsPerHost = MAX_CONCURRENT_REQUESTS
+    }
+
     private val okHttp: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(dispatcher)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
@@ -118,6 +132,10 @@ class ApiProvider(
     companion object {
         /** Uploads may need this long before the server answers (see [uploadOkHttp]). */
         private const val UPLOAD_TIMEOUT_MINUTES = 10L
+
+        /** 全局并发上限；贴着 12 条上传流再留出普通查询的余量。 */
+        private const val MAX_CONCURRENT_REQUESTS = 32
+
         /**
          * Normalizes user-entered server URLs:
          * - defaults to `http://` when no scheme is present

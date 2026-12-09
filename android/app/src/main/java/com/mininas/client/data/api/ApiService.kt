@@ -1,6 +1,7 @@
 package com.mininas.client.data.api
 
 import okhttp3.MultipartBody
+import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import retrofit2.http.Body
 import retrofit2.http.DELETE
@@ -9,6 +10,7 @@ import retrofit2.http.Multipart
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Part
+import retrofit2.http.Path
 import retrofit2.http.Query
 
 /**
@@ -56,6 +58,32 @@ interface ApiService {
         @Query("q") q: String,
         @Query("path") path: String? = null,
     ): ApiResponse<List<FileInfo>>
+
+    /**
+     * 批量查询一批虚拟路径在远端是否已存在及大小。
+     *
+     * 按文件名比对的跳过逻辑会误判同名不同路径的文件（不同相机目录里的
+     * IMG_0001.JPG 很常见），这里按「确切路径 + 大小」核对，一次请求覆盖
+     * 整批，而不是每文件一次往返。
+     */
+    @POST("/api/files/exists")
+    suspend fun existsBatch(@Body body: ExistsRequest): ApiResponse<ExistsResult>
+
+    // ---- 分片 / 断点续传上传（Android 同步） ----
+
+    @PUT("/api/upload/init")
+    suspend fun uploadInit(@Body body: UploadInitRequest): ApiResponse<UploadInitResult>
+
+    /** 写入单个分片。分片序号是路径参数，服务端按它算写入偏移。 */
+    @PUT("/api/upload/{id}/part/{index}")
+    suspend fun uploadPart(
+        @Path("id") id: String,
+        @Path("index") index: Int,
+        @Body body: RequestBody,
+    ): ApiResponse<Unit>
+
+    @PUT("/api/upload/{id}/complete")
+    suspend fun uploadComplete(@Path("id") id: String): ApiResponse<UploadCompleteResult>
 
     @Multipart
     @POST("/api/files/upload")

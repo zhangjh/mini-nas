@@ -49,6 +49,7 @@ func NewRouter(d Deps) http.Handler {
 	authM := NewAuthMiddleware(cfg.JWTSecret)
 	authH := NewAuthHandler(authM, d.Users)
 	fileH := NewFileHandler(d.Files, d.Thumbs, d.Hashes, d.Index, cfg.Dedup, cfg.HostRoot)
+	uploadH := NewUploadHandler(d.Files, d.Hashes, cfg.Dedup, cfg.DataDir)
 	mountH := NewMountHandler(d.Mounts)
 	dedupH := NewDedupHandler(d.Dedup, d.Hashes, cfg.Dedup.Enabled)
 	trashH := NewTrashHandler(d.Trash)
@@ -67,7 +68,17 @@ func NewRouter(d Deps) http.Handler {
 		r.Get("/files/tree", fileH.Tree)
 		r.Get("/files/info", fileH.Info)
 		r.Get("/files/search", fileH.Search)
+		// 批量存在性查询：同步客户端用它替换逐文件 GET /files/info，
+		// 把 N 次 RTT 压成一次。
+		r.Post("/files/exists", fileH.Exists)
 		r.Post("/files/upload", fileH.Upload)
+		// Android 同步走 PUT 分片协议；旧的 multipart POST 留给 Web 手工上传。
+		// 分片序号必须是路径参数：chi 只按路由模板里的参数名填充 URLParam，
+		// 模板里没有 {index} 时读出来永远是空串，所有分片都会被判为非法。
+		r.Put("/upload/init", uploadH.Init)
+		r.Put("/upload/{id}/part/{index}", uploadH.Part)
+		r.Put("/upload/{id}/complete", uploadH.Complete)
+		r.Delete("/upload/{id}", uploadH.Abort)
 		r.Get("/files/download", fileH.Download)
 		r.Get("/files/preview", fileH.Preview)
 		r.Get("/thumb", fileH.Thumbnail)

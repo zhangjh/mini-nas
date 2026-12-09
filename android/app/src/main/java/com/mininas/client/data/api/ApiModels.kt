@@ -98,3 +98,46 @@ data class SystemDir(
     val name: String,
     val path: String,
 )
+
+/**
+ * 创建一个分片上传会话。带上 [uploadId] 表示续传：服务端会返回还有哪些
+ * 分片没落盘，客户端只补传缺失部分。
+ */
+@Serializable
+data class UploadInitRequest(
+    val path: String,
+    val name: String,
+    @SerialName("upload_id") val uploadId: String = "",
+    val md5: String = "",
+    val size: Long,
+    @SerialName("chunk_size") val chunkSize: Long,
+)
+
+/**
+ * 会话状态。[chunkSize] 以服务端返回值为准——续传时会话里已经写进去的
+ * 分片是按老尺寸排的，客户端改尺寸会让所有偏移错位。
+ */
+@Serializable
+data class UploadInitResult(
+    @SerialName("upload_id") val uploadId: String = "",
+    @SerialName("chunk_size") val chunkSize: Long = 0,
+    @SerialName("chunk_count") val chunkCount: Int = 0,
+    val size: Long = 0,
+    /** 已完整落盘的分片下标。 */
+    val uploaded: List<Int> = emptyList(),
+)
+
+@Serializable
+data class UploadCompleteResult(
+    val size: Long = 0,
+    val path: String = "",
+    val name: String = "",
+    val duplicate: Boolean = false,
+)
+
+/** 批量存在性查询：一次换掉 N 次 GET /files/info。 */
+@Serializable
+data class ExistsRequest(val paths: List<String>)
+
+@Serializable
+data class ExistsResult(val sizes: Map<String, Long> = emptyMap())

@@ -11,6 +11,8 @@ import com.mininas.client.data.prefs.SyncHistoryEntry
 import com.mininas.client.data.prefs.SyncStore
 import com.mininas.client.data.prefs.SyncTaskDef
 import com.mininas.client.data.prefs.SyncedFileEntry
+import com.mininas.client.data.repo.ChunkedUploader
+import com.mininas.client.data.repo.FileRepository
 import com.mininas.client.data.repo.toErrorMessage
 import com.mininas.client.util.PathUtil
 import kotlinx.coroutines.CancellationException
@@ -275,20 +277,40 @@ class SyncEngine(
         // the per-file progress.
         val manifest = app.syncStore.getSyncedFiles(task.syncKey).toMutableMap()
 
-        // On the first run (no watermark), the local manifest is empty.
-        // Fetch the server-side file tree so we can exclude files that
-        // already exist in the target directory — this avoids redundant
-        // re-uploads after a reinstall or cache wipe, when the local
-        // watermark and manifest are gone. Matching is by file name only:
-        // the server-side directory structure or the picked source folder
-        // may differ from the previous run, so a path-exact comparison
-        // would miss files that are in fact already synced. One bulk
-        // request instead of N per-file probes.
-        // A fresh run performs one remote request here, so make sure the
-        // route is still usable before firing it.
+        // 远端核对：一次批量查询，把「远端已有」的文件从任务里剔除。
+        //
+        // 优先用 exists 按「确切路径 + 大小」比对。早先的实现是首轮拉整棵树
+        // 再按文件名匹配，误跳过很常见：不同相机目录里的 IMG_0001.JPG、
+        // 不同子目录里的同名文档，都会被当成已同步而不上传——这类文件用户
+        // 永远看不到，属于静默丢数据。exists 一次请求覆盖 500 个路径，成本
+        // 与树查询同量级，但结论是确定的。
+        //
+        // 服务端较旧没有该接口时（404）退回原来的树 + 文件名匹配，行为与
+        // 之前一致。
+        // 下面这次远端核对会发真实请求，先确认路由可用（仅局域网模式下
+        // 不在家时不该把请求发到公网地址）。
         awaitUsableRoute(task.id, network, lanOnly)
 
-        val remoteFileNames: Set<String> = if (lastSyncAt == 0L) {
+        val remoteExact: Map<String, Long>? = if (files.isNotEmpty()) {
+            bus.update(task.id) { it.copy(message = "核对远端已同步文件…") }
+            val prefix = task.targetPath.trimEnd('/') + "/"
+            runCatching {
+                files
+                    .chunked(FileRepository.EXISTS_BATCH)
+                    .flatMap { group ->
+                        app.fileRepo
+                            .existsBatch(group.map { PathUtil.join(task.targetPath, it.relativePath) })
+                            .map { (path, size) -> path.removePrefix(prefix) to size }
+                    }
+                    .toMap()
+            }.getOrNull()
+        } else {
+            emptyMap()
+        }
+
+        // 退路：按文件名比对。只在 exists 不可用且是首轮（本地清单为空）时
+        // 才拉整棵树——重装 App 或清缓存后清单全丢，这一遍能避免整库重传。
+        val remoteFileNames: Set<String> = if (remoteExact == null && lastSyncAt == 0L) {
             bus.update(task.id) { it.copy(message = "检查远端已同步文件…") }
             try {
                 app.fileRepo.listFileTree(task.targetPath)
@@ -316,7 +338,13 @@ class SyncEngine(
                 local.size == entry.size &&
                 (entry.lastModified == 0L || local.lastModified == entry.lastModified)
             val fileName = entry.relativePath.substringAfterLast('/')
-            val onRemote = fileName in remoteFileNames
+            // exists 给的是「路径 → 大小」，必须两者都对上才算已同步：同名
+            // 同路径但内容变了（重拍、编辑后覆盖）仍然要重传。
+            val onRemote = if (remoteExact != null) {
+                remoteExact[entry.relativePath] == entry.size
+            } else {
+                fileName in remoteFileNames
+            }
             if (!localUpToDate && !onRemote) return@filterNot false
 
             preSkipped++
@@ -336,7 +364,7 @@ class SyncEngine(
                     relativePath = entry.relativePath,
                     status = "skipped",
                     size = entry.size,
-                    message = if (onRemote) "远端已存在同名文件" else "本地已同步，未修改",
+                    message = if (onRemote) "远端已存在相同文件" else "本地已同步，未修改",
                 )
             )
             true
@@ -468,6 +496,9 @@ class SyncEngine(
                                 targetDir = targetDir,
                                 fileName = fileName,
                                 network = network,
+                                // 上一轮中断时留下的分片会话：带上它，服务端
+                                // 只收缺失的分片，而不是把整个视频重传一遍。
+                                resumeUploadId = retryQueue[entry.relativePath]?.uploadId,
                                 onProgress = { p ->
                                     // The body reports every 64KB. Feed the bus
                                     // only on visible steps, otherwise the
@@ -526,7 +557,7 @@ class SyncEngine(
                                     is UploadOutcome.Timeout -> {
                                         failedCount.incrementAndGet()
                                         consecutiveTimeouts++
-                                        enqueueRetry(retryQueue, entry, "上传超时")
+                                        enqueueRetry(retryQueue, entry, "上传超时", outcome.uploadId)
                                         history.add(
                                             SyncHistoryEntry(
                                                 id = UUID.randomUUID().toString(),
@@ -571,7 +602,7 @@ class SyncEngine(
                                         if (gone) {
                                             retryQueue.remove(entry.relativePath)
                                         } else {
-                                            enqueueRetry(retryQueue, entry, message)
+                                            enqueueRetry(retryQueue, entry, message, outcome.uploadId)
                                         }
                                         history.add(
                                             SyncHistoryEntry(
@@ -671,8 +702,10 @@ class SyncEngine(
     private sealed interface UploadOutcome {
         data object Success : UploadOutcome
         data object NetworkLost : UploadOutcome
-        data class Timeout(val error: Throwable?) : UploadOutcome
-        data class Failure(val error: Throwable?) : UploadOutcome
+        // uploadId 是分片会话 id：失败时带回去存进重试队列，下一轮从缺失的
+        // 分片接着传，而不是从 0 重来。
+        data class Timeout(val error: Throwable?, val uploadId: String? = null) : UploadOutcome
+        data class Failure(val error: Throwable?, val uploadId: String? = null) : UploadOutcome
     }
 
     /**
@@ -742,36 +775,60 @@ class SyncEngine(
      * Runs one upload while watching [network]. If the required network
      * disappears mid-request the OkHttp call is cancelled, so a Wi-Fi drop
      * cannot keep streaming the rest of a large file over cellular.
+     *
+     * 大于 [ChunkedUploader.CHUNK_SIZE] 的文件走分片协议（8MB 一片、多路
+     * 并行、失败可续传）：整包上传在高 RTT 链路上填不满带宽，且一个请求
+     * 传到底意味着中途断开就得从 0 重来。小文件仍走单请求——它们的耗时
+     * 几乎全在往返上，分片的 init/complete 反而更贵。
      */
     private suspend fun uploadWithNetworkGuard(
         entry: DocEntry,
         targetDir: String,
         fileName: String,
         network: SyncNetworkMonitor,
+        resumeUploadId: String? = null,
         onProgress: (Float) -> Unit,
     ): UploadOutcome {
         var networkLost = false
+        // 会话 id 在 init 返回后才存在；失败时要把它带回重试队列。
+        val sessionId = AtomicReference(resumeUploadId)
         return coroutineScope {
             val upload = async {
                 try {
-                    withTimeout(uploadTimeoutMs(entry.size)) {
-                        app.fileRepo.uploadFile(
-                            path = targetDir,
-                            contentResolver = app.contentResolver,
-                            uri = entry.uri,
-                            fileName = fileName,
-                            size = entry.size,
-                            mimeType = entry.mimeType,
-                            onProgress = onProgress,
-                        )
+                    if (entry.size > ChunkedUploader.CHUNK_SIZE) {
+                        withTimeout(chunkedTimeoutMs(entry.size)) {
+                            app.fileRepo.uploadFileResumable(
+                                path = targetDir,
+                                contentResolver = app.contentResolver,
+                                uri = entry.uri,
+                                fileName = fileName,
+                                size = entry.size,
+                                mimeType = entry.mimeType,
+                                resumeUploadId = resumeUploadId,
+                                onProgress = onProgress,
+                                onSession = { id -> if (id.isNotBlank()) sessionId.set(id) },
+                            )
+                        }
+                    } else {
+                        withTimeout(uploadTimeoutMs(entry.size)) {
+                            app.fileRepo.uploadFile(
+                                path = targetDir,
+                                contentResolver = app.contentResolver,
+                                uri = entry.uri,
+                                fileName = fileName,
+                                size = entry.size,
+                                mimeType = entry.mimeType,
+                                onProgress = onProgress,
+                            )
+                        }
                     }
                     UploadOutcome.Success
                 } catch (e: TimeoutCancellationException) {
-                    UploadOutcome.Timeout(e)
+                    UploadOutcome.Timeout(e, sessionId.get())
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    UploadOutcome.Failure(e)
+                    UploadOutcome.Failure(e, sessionId.get())
                 }
             }
             val guard = launch {
@@ -794,6 +851,7 @@ class SyncEngine(
         queue: MutableMap<String, PendingUpload>,
         entry: DocEntry,
         error: String,
+        uploadId: String? = null,
     ) {
         queue[entry.relativePath] = PendingUpload(
             relativeParent = entry.relativeParent,
@@ -804,6 +862,8 @@ class SyncEngine(
             mimeType = entry.mimeType,
             attempts = (queue[entry.relativePath]?.attempts ?: 0) + 1,
             lastError = error,
+            // 保留分片会话：下一轮只补传没落盘的分片。
+            uploadId = uploadId ?: queue[entry.relativePath]?.uploadId,
         )
     }
 
@@ -1000,6 +1060,14 @@ class SyncEngine(
         return bySize.coerceIn(MIN_UPLOAD_TIMEOUT_MS, MAX_UPLOAD_TIMEOUT_MS)
     }
 
+    /**
+     * 分片上传的整文件超时。比整包更宽松，因为中断的代价不再是「从 0 重传」：
+     * 已落盘的分片服务端记着，下一轮只补缺失部分。真正的卡死由分片级的速率
+     * 预算（[ChunkedUploader]）识别，这里只是兜底，避免一轮同步无限期挂着。
+     */
+    private fun chunkedTimeoutMs(size: Long): Long =
+        maxOf(uploadTimeoutMs(size), CHUNKED_MIN_TIMEOUT_MS)
+
     companion object {
         /** 同时进行的上传数。局域网下 3 路足以跑满千兆，又不会压垮低配 NAS。 */
         private const val UPLOAD_CONCURRENCY = 3
@@ -1024,6 +1092,9 @@ class SyncEngine(
 
         private const val MIN_UPLOAD_TIMEOUT_MS = 180_000L // 3 分钟
         private const val MAX_UPLOAD_TIMEOUT_MS = 1_200_000L // 20 分钟
+
+        /** 分片上传的兜底上限；中断可续传，所以可以给得更宽。 */
+        private const val CHUNKED_MIN_TIMEOUT_MS = 1_800_000L // 30 分钟
 
         private const val AUTH_EXPIRED_MESSAGE = "登录已失效，同步中止"
         private const val CANCELLED_MESSAGE = "同步已取消"

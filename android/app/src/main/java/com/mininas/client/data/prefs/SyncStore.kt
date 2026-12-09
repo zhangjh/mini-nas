@@ -98,6 +98,11 @@ data class PendingUpload(
     val mimeType: String,
     val attempts: Int = 1,
     val lastError: String = "",
+    /**
+     * 分片上传的会话 id。上传中断后带回去，服务端据此跳过已落盘的分片，
+     * 下一轮只补传缺失部分。null 表示还没建立过会话（或走单请求上传）。
+     */
+    val uploadId: String? = null,
 )
 
 /**

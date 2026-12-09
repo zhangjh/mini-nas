@@ -5,6 +5,7 @@ import android.net.Uri
 import com.mininas.client.data.api.ApiProvider
 import com.mininas.client.data.api.CreateMountRequest
 import com.mininas.client.data.api.DeleteRequest
+import com.mininas.client.data.api.ExistsRequest
 import com.mininas.client.data.api.FileInfo
 import com.mininas.client.data.api.FileList
 import com.mininas.client.data.api.MkdirRequest
@@ -41,6 +42,8 @@ class FileRepository(
      */
     private val uploadApi get() = apiProvider.upload
 
+    private val chunkedUploader = ChunkedUploader(apiProvider)
+
     suspend fun listFiles(
         path: String? = null,
         page: Int? = null,
@@ -69,6 +72,49 @@ class FileRepository(
             if (e.code() == 404) null else throw e
         }
     }
+
+    /**
+     * 批量查询远端已存在的文件大小，键是传入的虚拟路径。
+     *
+     * 与 [listFileTree] 的分工：整棵树适合首轮一次摸清远端全貌，但它是
+     * 「按文件名」的近似（重装后目录结构可能变了）；本方法按确切路径 +
+     * 大小核对，用于修正同名不同路径的误跳过。一次请求覆盖 [EXISTS_BATCH]
+     * 个路径，不是每文件一次往返。
+     */
+    suspend fun existsBatch(paths: List<String>): Map<String, Long> {
+        if (paths.isEmpty()) return emptyMap()
+        return api.existsBatch(ExistsRequest(paths)).unwrap().sizes
+    }
+
+    /**
+     * 分片 / 断点续传上传。大于 [ChunkedUploader.CHUNK_SIZE] 的文件走这条路：
+     * 8MB 一片、4 路并行、失败可续传。小文件仍用 [uploadFile]——它们的
+     * 开销在往返次数上，分片的 init/complete 反而更贵。
+     *
+     * @param resumeUploadId 上一轮中断留下的会话 id，用于跳过已落盘分片。
+     * @param onSession 会话建立后回调 id，调用方应落盘以便下一轮续传。
+     */
+    suspend fun uploadFileResumable(
+        path: String,
+        contentResolver: ContentResolver,
+        uri: Uri,
+        fileName: String,
+        size: Long,
+        mimeType: String? = null,
+        resumeUploadId: String? = null,
+        onProgress: ((Float) -> Unit)? = null,
+        onSession: ((String) -> Unit)? = null,
+    ): ChunkedUploader.Result = chunkedUploader.upload(
+        dirPath = path,
+        contentResolver = contentResolver,
+        uri = uri,
+        fileName = fileName,
+        size = size,
+        mimeType = mimeType,
+        resumeUploadId = resumeUploadId,
+        onProgress = onProgress,
+        onSession = onSession,
+    )
 
     suspend fun search(q: String, path: String? = null): List<FileInfo> =
         api.searchFiles(q, path).unwrap()
@@ -143,6 +189,11 @@ class FileRepository(
 
     suspend fun deleteMount(name: String) {
         api.deleteMount(name).unwrap()
+    }
+
+    companion object {
+        /** 单次批量存在性查询的路径数上限，与服务端 maxExistsBatch 对齐。 */
+        const val EXISTS_BATCH = 500
     }
 }
 
